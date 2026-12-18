@@ -98,7 +98,7 @@ pub enum EmbeddingLoaderType {
     /// handled by a dedicated vision loader rather than the token-model path.
     #[serde(rename = "ijepa")]
     Ijepa,
-    #[serde(rename = "bert")]
+    #[serde(rename = "bert", alias = "xlmroberta", alias = "roberta")]
     Bert,
     /// Nomic-BERT text encoder (`nomic-ai/nomic-embed-text-v1.5`): RoPE instead of absolute
     /// positions, fused Wqkv, SwiGLU MLP, post-norm blocks.
@@ -117,6 +117,9 @@ impl EmbeddingLoaderType {
             | "Zen3EmbeddingModel"
             | "Zen5EmbeddingModel" => Ok(Self::Qwen3Embedding),
             "BertModel" | "BertForMaskedLM" => Ok(Self::Bert),
+            "XLMRobertaModel" | "XLMRobertaForMaskedLM" | "RobertaModel" | "RobertaForMaskedLM" => {
+                Ok(Self::Bert)
+            }
             "NomicBertModel" => Ok(Self::NomicBert),
             other => anyhow::bail!(
                 "Unsupported Hugging Face Transformers model class `{other}`. Please raise an issue."
@@ -135,10 +138,10 @@ impl FromStr for EmbeddingLoaderType {
                 Ok(Self::Qwen3Embedding)
             }
             "ijepa" => Ok(Self::Ijepa),
-            "bert" => Ok(Self::Bert),
+            "bert" | "xlmroberta" | "roberta" => Ok(Self::Bert),
             "nomicbert" => Ok(Self::NomicBert),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `nomicbert`."
+                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `xlmroberta`, `roberta`, `nomicbert`."
             )),
         }
     }
@@ -900,8 +903,10 @@ impl DeviceMappedModelLoader for Qwen3EmbeddingLoader {
 /// [`EmbeddingModelLoader`] for a BERT encoder (sentence-transformers embeddings).
 ///
 /// Bidirectional (non-causal). Serves `BertModel`/`BertForMaskedLM` checkpoints such as
-/// `sentence-transformers/all-MiniLM-L6-v2`; the pipeline applies the model's
-/// `modules.json` pooling + normalization on top of the returned token states.
+/// `sentence-transformers/all-MiniLM-L6-v2`, and the RoBERTa/XLM-RoBERTa encoders
+/// (`RobertaModel`, `XLMRobertaModel`) behind models like `BAAI/bge-m3`; the pipeline
+/// applies the model's `modules.json` pooling + normalization on top of the returned
+/// token states.
 pub struct BertLoader;
 
 impl EmbeddingModelLoader for BertLoader {

@@ -5,7 +5,11 @@
 //! - sentence-transformers/all-MiniLM-L6-v2
 //! - sentence-transformers/all-mpnet-base-v2
 //! - BAAI/bge-small-en-v1.5
+//! - BAAI/bge-m3 (XLM-RoBERTa)
 //! - thenlper/gte-small
+//!
+//! RoBERTa/XLM-RoBERTa checkpoints (`model_type` "roberta"/"xlm-roberta") share the
+//! encoder but count position ids over non-padding tokens instead of every slot.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
@@ -62,12 +66,48 @@ pub struct BertConfig {
     pub type_vocab_size: usize,
     /// Pad token ID for masking
     pub pad_token_id: Option<usize>,
+    /// HF `model_type` (e.g. "bert", "roberta", "xlm-roberta"); selects the
+    /// position-id scheme. Absent means classic BERT.
+    pub model_type: Option<String>,
+}
+
+/// How position ids are built: classic BERT counts every slot from 0;
+/// RoBERTa/XLM-R counts only non-padding tokens and pins padding to `padding_idx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionIdMode {
+    Bert,
+    Roberta { padding_idx: usize },
 }
 
 impl BertConfig {
     fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
     }
+
+    fn position_id_mode(&self) -> PositionIdMode {
+        match self.model_type.as_deref() {
+            Some("roberta") | Some("xlm-roberta") => PositionIdMode::Roberta {
+                // HF defaults `pad_token_id` to 1 for both families.
+                padding_idx: self.pad_token_id.unwrap_or(1),
+            },
+            _ => PositionIdMode::Bert,
+        }
+    }
+}
+
+/// RoBERTa-style position ids, matching HF `create_position_ids_from_input_ids`:
+/// `cumsum(input_ids != pad) * (input_ids != pad) + padding_idx`.
+///
+/// Note the intentional RoBERTa offset: real tokens count from `padding_idx + 1`
+/// (so with `padding_idx = 1` the first real token is at position 2, not 1), while
+/// every padding token is pinned to `padding_idx`. This is the documented RoBERTa/
+/// XLM-R behavior and is what `BAAI/bge-m3` expects; do not "fix" it to start at 1.
+fn roberta_position_ids(input_ids: &Tensor, padding_idx: usize) -> Result<Tensor> {
+    let mask = input_ids.ne(padding_idx as u32)?.to_dtype(DType::F32)?;
+    let incremental = mask.cumsum(1)?;
+    (incremental * mask)?
+        .affine(1.0, padding_idx as f64)?
+        .to_dtype(DType::U32)
 }
 
 /// BERT embeddings: word + position + token_type + LayerNorm
@@ -76,6 +116,7 @@ struct BertEmbeddings {
     position_embeddings: Embedding,
     token_type_embeddings: Embedding,
     layer_norm: LayerNorm,
+    position_id_mode: PositionIdMode,
 }
 
 impl BertEmbeddings {
@@ -109,6 +150,7 @@ impl BertEmbeddings {
             position_embeddings,
             token_type_embeddings,
             layer_norm: ln,
+            position_id_mode: cfg.position_id_mode(),
         })
     }
 
@@ -119,10 +161,16 @@ impl BertEmbeddings {
         // Word embeddings
         let word_embeds = self.word_embeddings.forward(input_ids)?;
 
-        // Position embeddings (0, 1, 2, ..., seq_len-1)
-        let position_ids = Tensor::arange(0u32, seq_len as u32, device)?
-            .unsqueeze(0)?
-            .expand((batch_size, seq_len))?;
+        // Position embeddings: classic BERT uses (0, 1, 2, ..., seq_len-1);
+        // RoBERTa/XLM-R counts non-padding tokens (see `roberta_position_ids`).
+        let position_ids = match self.position_id_mode {
+            PositionIdMode::Bert => Tensor::arange(0u32, seq_len as u32, device)?
+                .unsqueeze(0)?
+                .expand((batch_size, seq_len))?,
+            PositionIdMode::Roberta { padding_idx } => {
+                roberta_position_ids(input_ids, padding_idx)?
+            }
+        };
         let position_embeds = self.position_embeddings.forward(&position_ids)?;
 
         // Token type embeddings (default to zeros if not provided)
@@ -393,8 +441,13 @@ impl BertEmbeddingModel {
 
         let mapper = normal_loading_metadata.mapper;
 
-        // Sentence-transformers models don't have "bert." prefix
-        // Standard BERT models do, so we try both
+        // Sentence-transformers checkpoints keep the encoder at the root; HF
+        // RoBERTa/XLM-RoBERTa checkpoints nest it under "roberta.".
+        let vb = if vb.contains_tensor("roberta.embeddings.word_embeddings.weight") {
+            vb.pp("roberta")
+        } else {
+            vb
+        };
         let embeddings = BertEmbeddings::new(cfg, vb.pp("embeddings"))?;
         let encoder = BertEncoder::new(cfg, vb.pp("encoder"))?;
 
@@ -525,8 +578,13 @@ mod tests {
     }
 
     // Random-init checkpoint with the exact sentence-transformers BERT tensor keys (no
-    // `bert.` prefix, `encoder.layer.{i}`, post-norm blocks).
-    fn write_checkpoint(cfg: &BertConfig, dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    // `bert.` prefix, `encoder.layer.{i}`, post-norm blocks). `prefix` nests the whole
+    // encoder under e.g. "roberta." for HF-style RoBERTa/XLM-R checkpoints.
+    fn write_checkpoint(
+        cfg: &BertConfig,
+        dir: &std::path::Path,
+        prefix: &str,
+    ) -> Result<std::path::PathBuf> {
         let mut rng = StdRng::seed_from_u64(0xbe27);
         let mut t = |shape: &[usize]| -> Result<Tensor> {
             let n: usize = shape.iter().product();
@@ -539,21 +597,21 @@ mod tests {
         let i = cfg.intermediate_size;
         let mut ts = std::collections::HashMap::new();
         ts.insert(
-            "embeddings.word_embeddings.weight".to_string(),
+            format!("{prefix}embeddings.word_embeddings.weight"),
             t(&[cfg.vocab_size, h])?,
         );
         ts.insert(
-            "embeddings.position_embeddings.weight".to_string(),
+            format!("{prefix}embeddings.position_embeddings.weight"),
             t(&[cfg.max_position_embeddings, h])?,
         );
         ts.insert(
-            "embeddings.token_type_embeddings.weight".to_string(),
+            format!("{prefix}embeddings.token_type_embeddings.weight"),
             t(&[cfg.type_vocab_size, h])?,
         );
-        ts.insert("embeddings.LayerNorm.weight".to_string(), one(h)?);
-        ts.insert("embeddings.LayerNorm.bias".to_string(), zero(h)?);
+        ts.insert(format!("{prefix}embeddings.LayerNorm.weight"), one(h)?);
+        ts.insert(format!("{prefix}embeddings.LayerNorm.bias"), zero(h)?);
         for l in 0..cfg.num_hidden_layers {
-            let p = format!("encoder.layer.{l}");
+            let p = format!("{prefix}encoder.layer.{l}");
             for proj in ["query", "key", "value"] {
                 ts.insert(format!("{p}.attention.self.{proj}.weight"), t(&[h, h])?);
                 ts.insert(format!("{p}.attention.self.{proj}.bias"), zero(h)?);
@@ -616,6 +674,129 @@ mod tests {
     }
 
     #[test]
+    fn xlmr_registry_dispatch() {
+        use crate::pipeline::EmbeddingLoaderType;
+        for name in [
+            "XLMRobertaModel",
+            "XLMRobertaForMaskedLM",
+            "RobertaModel",
+            "RobertaForMaskedLM",
+        ] {
+            assert_eq!(
+                EmbeddingLoaderType::from_causal_lm_name(name).unwrap(),
+                EmbeddingLoaderType::Bert
+            );
+        }
+        for name in ["xlmroberta", "roberta", "bert"] {
+            assert_eq!(
+                name.parse::<EmbeddingLoaderType>().unwrap(),
+                EmbeddingLoaderType::Bert
+            );
+            let de: EmbeddingLoaderType = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(de, EmbeddingLoaderType::Bert);
+        }
+    }
+
+    #[test]
+    fn roberta_position_ids_match_hf() -> Result<()> {
+        let device = Device::Cpu;
+        // Hand-computed against HF `create_position_ids_from_input_ids` with
+        // padding_idx 1: positions = cumsum(ids != pad) * (ids != pad) + pad.
+        // Real tokens start at padding_idx + 1 = 2 (the RoBERTa offset); pads stay at 1.
+        let ids = Tensor::from_vec(
+            vec![
+                0u32, 5, 6, 2, // no padding
+                0, 5, 1, 1, // trailing padding
+                1, 1, 1, 1, // all padding
+                0, 1, 5, 6, // padding in the middle
+            ],
+            (4, 4),
+            &device,
+        )?;
+        let pos = roberta_position_ids(&ids, 1)?;
+        assert_eq!(
+            pos.to_vec2::<u32>()?,
+            vec![
+                vec![2, 3, 4, 5],
+                vec![2, 3, 1, 1],
+                vec![1, 1, 1, 1],
+                vec![2, 1, 3, 4],
+            ]
+        );
+
+        // Same formula with padding_idx 0.
+        let ids = Tensor::from_vec(vec![0u32, 5, 6, 0, 3, 4, 0, 0], (2, 4), &device)?;
+        let pos = roberta_position_ids(&ids, 0)?;
+        assert_eq!(
+            pos.to_vec2::<u32>()?,
+            vec![vec![0, 1, 2, 0], vec![1, 2, 0, 0]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn xlmr_toy_forward_cls_pool() -> Result<()> {
+        use crate::embedding_models::{Normalize, Pooling};
+        use hanzo_ml::IndexOp;
+
+        let device = Device::Cpu;
+        // Tiny XLM-R config: single token type, pad 1, RoBERTa position ids.
+        let cfg = BertConfig {
+            vocab_size: 24,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            hidden_act: Activation::Gelu,
+            layer_norm_eps: 1e-5,
+            max_position_embeddings: 20,
+            type_vocab_size: 1,
+            pad_token_id: Some(1),
+            model_type: Some("xlm-roberta".to_string()),
+        };
+        let flash = FlashParams::empty(true);
+        let ids = Tensor::from_vec(vec![0u32, 5, 6, 2], (1, 4), &device)?;
+        let pool: Pooling =
+            serde_json::from_str(r#"{"embedding_dimension": 16, "pooling_mode": "cls"}"#).unwrap();
+
+        // Both weight layouts: bare (sentence-transformers) and "roberta."-prefixed (HF).
+        for prefix in ["", "roberta."] {
+            let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+            let path = write_checkpoint(&cfg, dir.path(), prefix)?;
+            let model = load_toy(&path, &cfg, &device)?;
+            let hidden = model.forward(&ids, &flash)?;
+            assert_eq!(hidden.dims3()?, (1, 4, cfg.hidden_size));
+            let flat = hidden.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                flat.iter().all(|x| x.is_finite()),
+                "embeddings must be finite"
+            );
+
+            // CLS pooling (bge-m3's 1_Pooling) picks token 0; Normalize makes it unit length.
+            let pooled = pool.forward(&hidden)?;
+            let cls = hidden.i((.., 0, ..))?;
+            assert_eq!(pooled.to_vec2::<f32>()?, cls.to_vec2::<f32>()?);
+            let normed = Normalize.forward(&pooled)?;
+            let sq = normed.sqr()?.sum_all()?.to_scalar::<f32>()?;
+            assert!(
+                (sq - 1.0).abs() < 1e-5,
+                "normalized embedding must be unit length"
+            );
+
+            // Trailing padding must not move the CLS embedding: pad tokens sit at
+            // position padding_idx and are masked out of attention.
+            let padded = Tensor::from_vec(vec![0u32, 5, 6, 2, 1, 1], (1, 6), &device)?;
+            let cls_padded = pool.forward(&model.forward(&padded, &flash)?)?;
+            let diff = (cls_padded - cls)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                diff < 1e-5,
+                "padding must not change the CLS embedding (diff {diff})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bert_toy_forward_embeds() -> Result<()> {
         let device = Device::Cpu;
         let cfg = BertConfig {
@@ -629,9 +810,10 @@ mod tests {
             max_position_embeddings: 16,
             type_vocab_size: 2,
             pad_token_id: Some(0),
+            model_type: None,
         };
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
-        let path = write_checkpoint(&cfg, dir.path())?;
+        let path = write_checkpoint(&cfg, dir.path(), "")?;
         let model = load_toy(&path, &cfg, &device)?;
         let flash = FlashParams::empty(true);
 
@@ -690,5 +872,47 @@ mod tests {
         assert_eq!(cfg.hidden_size, 384);
         assert_eq!(cfg.num_hidden_layers, 6);
         assert_eq!(cfg.head_dim(), 32); // 384 / 12
+    }
+
+    #[test]
+    fn test_xlmr_config_bge_m3() {
+        // BAAI/bge-m3 config (trimmed to the fields this model reads).
+        let json = r#"{
+            "architectures": ["XLMRobertaModel"],
+            "model_type": "xlm-roberta",
+            "vocab_size": 250002,
+            "hidden_size": 1024,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 16,
+            "intermediate_size": 4096,
+            "hidden_act": "gelu",
+            "max_position_embeddings": 8194,
+            "type_vocab_size": 1,
+            "pad_token_id": 1
+        }"#;
+        let cfg: BertConfig = serde_json::from_str(json).unwrap();
+
+        assert_eq!(cfg.vocab_size, 250002);
+        assert_eq!(cfg.hidden_size, 1024);
+        assert_eq!(cfg.num_hidden_layers, 24);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.max_position_embeddings, 8194);
+        assert_eq!(cfg.type_vocab_size, 1);
+        assert_eq!(cfg.head_dim(), 64); // 1024 / 16
+        assert_eq!(
+            cfg.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+
+        // Classic BERT (no model_type) keeps the arange scheme; "roberta" selects
+        // the counting scheme just like "xlm-roberta".
+        let bert: BertConfig = serde_json::from_str(r#"{"pad_token_id": 0}"#).unwrap();
+        assert_eq!(bert.position_id_mode(), PositionIdMode::Bert);
+        let roberta: BertConfig =
+            serde_json::from_str(r#"{"model_type": "roberta", "pad_token_id": 1}"#).unwrap();
+        assert_eq!(
+            roberta.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
     }
 }
