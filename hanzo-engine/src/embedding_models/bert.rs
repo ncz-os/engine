@@ -163,6 +163,8 @@ impl BertEmbeddings {
 
         // Position embeddings: classic BERT uses (0, 1, 2, ..., seq_len-1);
         // RoBERTa/XLM-R counts non-padding tokens (see `roberta_position_ids`).
+        // Index dtype is U32, matching the word/type embeddings above: the
+        // embedding lookup (`index_select`) accepts U8/U32/I64 indices.
         let position_ids = match self.position_id_mode {
             PositionIdMode::Bert => Tensor::arange(0u32, seq_len as u32, device)?
                 .unsqueeze(0)?
@@ -793,6 +795,69 @@ mod tests {
                 "padding must not change the CLS embedding (diff {diff})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn xlmr_forward_leading_padding() -> Result<()> {
+        use crate::embedding_models::Pooling;
+        use hanzo_ml::IndexOp;
+
+        let device = Device::Cpu;
+        let cfg = BertConfig {
+            vocab_size: 24,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            intermediate_size: 32,
+            hidden_act: Activation::Gelu,
+            layer_norm_eps: 1e-5,
+            max_position_embeddings: 20,
+            type_vocab_size: 1,
+            pad_token_id: Some(1),
+            model_type: Some("xlm-roberta".to_string()),
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_checkpoint(&cfg, dir.path(), "roberta.")?;
+        let model = load_toy(&path, &cfg, &device)?;
+        let flash = FlashParams::empty(true);
+
+        // Leading padding, no padding, and all padding in one batch. The U32
+        // position ids feed the embedding lookup (`index_select` accepts U32),
+        // so the forward pass must succeed for every layout without panicking.
+        let ids = Tensor::from_vec(
+            vec![
+                1u32, 1, 5, 6, // leading padding
+                0, 5, 6, 2, // no padding
+                1, 1, 1, 1, // all padding
+            ],
+            (3, 4),
+            &device,
+        )?;
+        assert_eq!(
+            roberta_position_ids(&ids, 1)?.to_vec2::<u32>()?,
+            vec![vec![1, 1, 2, 3], vec![2, 3, 4, 5], vec![1, 1, 1, 1],]
+        );
+
+        let hidden = model.forward(&ids, &flash)?;
+        assert_eq!(hidden.dims3()?, (3, 4, cfg.hidden_size));
+        assert!(
+            hidden
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .all(|x| x.is_finite()),
+            "embeddings must be finite for leading/all padding"
+        );
+
+        // CLS pooling still selects token 0 of each row.
+        let pool: Pooling =
+            serde_json::from_str(r#"{"embedding_dimension": 16, "pooling_mode": "cls"}"#).unwrap();
+        let pooled = pool.forward(&hidden)?;
+        assert_eq!(
+            pooled.to_vec2::<f32>()?,
+            hidden.i((.., 0, ..))?.to_vec2::<f32>()?
+        );
         Ok(())
     }
 
