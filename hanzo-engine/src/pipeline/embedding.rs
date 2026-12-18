@@ -21,7 +21,7 @@ use crate::pipeline::EmbeddingModel;
 use crate::pipeline::EmbeddingModelLoader;
 use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths};
 use crate::pipeline::{
-    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, Qwen3EmbeddingLoader,
+    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, NomicBertLoader, Qwen3EmbeddingLoader,
 };
 use crate::pipeline::{ChatTemplate, EmbeddingModelPaths, IsqOrganization, Processor};
 use crate::prefix_cacher::PrefixCacheManagerV2;
@@ -176,6 +176,7 @@ impl EmbeddingLoaderBuilder {
             Some(EmbeddingLoaderType::EmbeddingGemma2) => Box::new(EmbeddingGemma2Loader),
             Some(EmbeddingLoaderType::Qwen3Embedding) => Box::new(Qwen3EmbeddingLoader),
             Some(EmbeddingLoaderType::Bert) => Box::new(BertLoader),
+            Some(EmbeddingLoaderType::NomicBert) => Box::new(NomicBertLoader),
             Some(EmbeddingLoaderType::Ijepa) => unreachable!("I-JEPA handled above"),
             None => Box::new(AutoEmbeddingLoader),
         };
