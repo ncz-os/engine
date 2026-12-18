@@ -1125,17 +1125,18 @@ impl DeviceMappedModelLoader for NomicBertLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        _weight_pack_factor: usize,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
         let cfg: NomicBertConfig = serde_json::from_str(config)?;
 
         let elems = {
-            // Both embedding matrices are ISQ-packable, so they share the pack factor.
-            let word = cfg.n_embd * cfg.vocab_size / weight_pack_factor;
-            let token_type = cfg.n_embd * cfg.type_vocab_size / weight_pack_factor;
-            // Embedding LayerNorm `emb_ln` (weight + bias); norms are never packed, matching
-            // the unpacked norm terms in layer_sizes_in_bytes. No absolute position embeddings.
+            // Nomic-BERT uses plain unquantized embeddings and linears (`isq_layer_regexes`
+            // is empty and `get_layers` returns nothing), so no weights are ISQ-packed and
+            // the pack factor must not shrink these estimates.
+            let word = cfg.n_embd * cfg.vocab_size;
+            let token_type = cfg.n_embd * cfg.type_vocab_size;
+            // Embedding LayerNorm `emb_ln` (weight + bias). No absolute position embeddings.
             let norm = 2 * cfg.n_embd;
             word + token_type + norm
         };
@@ -1146,7 +1147,7 @@ impl DeviceMappedModelLoader for NomicBertLoader {
         &self,
         config: &str,
         dtype: DType,
-        weight_pack_factor: usize,
+        _weight_pack_factor: usize,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg: NomicBertConfig = serde_json::from_str(config)?;
@@ -1154,15 +1155,17 @@ impl DeviceMappedModelLoader for NomicBertLoader {
         let h = cfg.n_embd;
         let i = cfg.n_inner;
         let per_layer_elems = {
-            // Fused Wqkv (3 * hidden out) and output projection. Upstream `NomicBertAttention`
-            // (nomic-ai/nomic-bert-2048, modeling_hf_nomic_bert.py) constructs both with
-            // `bias=config.qkv_proj_bias`, so the two bias terms share that flag.
-            let wqkv = h * (3 * h) / weight_pack_factor + bias_if!(cfg.qkv_proj_bias, 3 * h);
-            let out_proj = h * h / weight_pack_factor + bias_if!(cfg.qkv_proj_bias, h);
+            // Plain unquantized linears: weights are never ISQ-packed, so the pack factor
+            // does not apply (see `non_mapped_size_in_bytes`). Fused Wqkv (3 * hidden out)
+            // and output projection. Upstream `NomicBertAttention` (nomic-ai/nomic-bert-2048,
+            // modeling_hf_nomic_bert.py) constructs both with `bias=config.qkv_proj_bias`, so
+            // the two bias terms share that flag.
+            let wqkv = h * (3 * h) + bias_if!(cfg.qkv_proj_bias, 3 * h);
+            let out_proj = h * h + bias_if!(cfg.qkv_proj_bias, h);
             // SwiGLU: fc11 (up) and fc12 (gate) share the fc1 bias flag; fc2 the fc2 flag.
-            let fc11 = h * i / weight_pack_factor + bias_if!(cfg.mlp_fc1_bias, i);
-            let fc12 = h * i / weight_pack_factor + bias_if!(cfg.mlp_fc1_bias, i);
-            let fc2 = i * h / weight_pack_factor + bias_if!(cfg.mlp_fc2_bias, h);
+            let fc11 = h * i + bias_if!(cfg.mlp_fc1_bias, i);
+            let fc12 = h * i + bias_if!(cfg.mlp_fc1_bias, i);
+            let fc2 = i * h + bias_if!(cfg.mlp_fc2_bias, h);
             // Post-attention LayerNorm + post-FFN LayerNorm (weight + bias each).
             let norms = 2 * (2 * h);
             wqkv + out_proj + fc11 + fc12 + fc2 + norms
@@ -1178,6 +1181,9 @@ impl DeviceMappedModelLoader for NomicBertLoader {
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg: NomicBertConfig = serde_json::from_str(config)?;
 
+        if cfg.n_head == 0 || cfg.n_embd == 0 || !cfg.n_embd.is_multiple_of(cfg.n_head) {
+            anyhow::bail!("n_embd must be nonzero and divisible by a nonzero n_head");
+        }
         let head_dim = cfg.n_embd / cfg.n_head;
         let cfg = ModelConfigMetadata {
             max_seq_len: cfg.n_positions,

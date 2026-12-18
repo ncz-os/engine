@@ -27,7 +27,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    device_map::DeviceMapper,
+    attention::AttentionMask,
+    device_map::{DeviceMappedMask, DeviceMapper},
     layers::{embedding, layer_norm, linear_b, RotaryEmbedding},
     paged_attention::AttentionImplementation,
     pipeline::{
@@ -328,20 +329,21 @@ impl NomicBertEncoder {
         dtype: DType,
     ) -> Result<Self> {
         // One RoPE cache per device location, shared by the layers mapped to that device.
+        // Build each cache only once (the first layer seen on that device) instead of
+        // reallocating and discarding a cos/sin table for every layer.
         let mut ropes: HashMap<_, Arc<RotaryEmbedding>> = HashMap::new();
         for layer_idx in 0..cfg.n_layer {
             let device = mapper.device_for(layer_idx, false).unwrap_or(real_device);
-            ropes.insert(
-                device.location(),
-                Arc::new(RotaryEmbedding::new_partial(
+            if let std::collections::hash_map::Entry::Vacant(e) = ropes.entry(device.location()) {
+                e.insert(Arc::new(RotaryEmbedding::new_partial(
                     cfg.rotary_emb_base as f32,
                     cfg.rotary_dim(),
                     cfg.n_positions,
                     device,
                     !cfg.rotary_emb_interleaved,
                     dtype,
-                )?),
-            );
+                )?));
+            }
         }
 
         let vb_l = vb.pp("layers");
@@ -361,10 +363,19 @@ impl NomicBertEncoder {
         Ok(Self { layers })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: &DeviceMappedMask,
+        mapper: &dyn DeviceMapper,
+    ) -> Result<Tensor> {
         let mut hidden_states = hidden_states.clone();
-        for layer in &self.layers {
-            hidden_states = layer.forward(&hidden_states, attention_mask)?;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // Move the activations onto this layer's device before running it; layers may be
+            // split across devices (and differ from the embeddings device).
+            hidden_states = mapper.map(hidden_states, layer_idx)?;
+            let mask = attention_mask.get(hidden_states.device());
+            hidden_states = layer.forward(&hidden_states, mask.as_option_tensor())?;
         }
         Ok(hidden_states)
     }
@@ -401,8 +412,8 @@ impl NomicBertEmbeddingModel {
                 cfg.activation_function
             );
         }
-        if !cfg.n_embd.is_multiple_of(cfg.n_head) {
-            hanzo_ml::bail!("n_embd must be divisible by n_head");
+        if cfg.n_head == 0 || cfg.n_embd == 0 || !cfg.n_embd.is_multiple_of(cfg.n_head) {
+            hanzo_ml::bail!("n_embd must be nonzero and divisible by a nonzero n_head");
         }
         let rotary_dim = cfg.rotary_dim();
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > cfg.head_dim() {
@@ -465,13 +476,16 @@ impl EmbeddingModel for NomicBertEmbeddingModel {
 
         let attention_mask = self.make_attention_mask(input_ids)?;
         let attention_mask = match attention_mask {
-            Some(mask) => Some(mask.to_dtype(hidden_states.dtype())?),
-            None => None,
+            Some(mask) => AttentionMask::Custom(mask.to_dtype(hidden_states.dtype())?),
+            None => AttentionMask::None,
         };
+        // Replicate the mask once per unique layer device so each layer's attention runs
+        // entirely on its own device, matching the mapped hidden states.
+        let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
 
         // Return the full sequence output (pooling is done in the pipeline).
         self.encoder
-            .forward(&hidden_states, attention_mask.as_ref())
+            .forward(&hidden_states, &attention_mask, &*self.mapper)
     }
 
     fn device(&self) -> &Device {
@@ -506,6 +520,7 @@ mod tests {
     use super::*;
     use crate::DeviceMapSetting;
     use hanzo_ml::safetensors;
+    use hanzo_ml::IndexOp;
     use indicatif::MultiProgress;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -588,6 +603,23 @@ mod tests {
             ts.insert(format!("{p}.norm2.weight"), one(h)?);
             ts.insert(format!("{p}.norm2.bias"), zero(h)?);
         }
+        // Biases are drawn in a second pass so the weight tensors above are identical
+        // whether or not bias flags are set (same seed, same weight draw order). This lets
+        // tests compare bias-free vs biased models on the very same weights.
+        for l in 0..cfg.n_layer {
+            let p = format!("encoder.layers.{l}");
+            if cfg.qkv_proj_bias {
+                ts.insert(format!("{p}.attn.Wqkv.bias"), t(&[3 * h])?);
+                ts.insert(format!("{p}.attn.out_proj.bias"), t(&[h])?);
+            }
+            if cfg.mlp_fc1_bias {
+                ts.insert(format!("{p}.mlp.fc11.bias"), t(&[i])?);
+                ts.insert(format!("{p}.mlp.fc12.bias"), t(&[i])?);
+            }
+            if cfg.mlp_fc2_bias {
+                ts.insert(format!("{p}.mlp.fc2.bias"), t(&[h])?);
+            }
+        }
         let path = dir.join("model.safetensors");
         safetensors::save(&ts, &path)?;
         Ok(path)
@@ -652,22 +684,20 @@ mod tests {
         );
         assert_eq!(loader.num_layers(&config).unwrap(), cfg.n_layer);
 
-        // With ISQ packing (factor 4) the embedding matrices and linear weights shrink, but
-        // LayerNorm parameters and biases never do.
-        let packed_non_mapped = (24 * 16 / 4) + (2 * 16 / 4) + 2 * 16;
+        // Nomic-BERT has no ISQ-quantized weights (`isq_layer_regexes` is empty), so a pack
+        // factor > 1 must NOT shrink the estimates: device-map planning has to charge the
+        // full unquantized size or it will over-place layers on a device.
         assert_eq!(
             loader
                 .non_mapped_size_in_bytes(&config, DType::F32, 4, None)
                 .unwrap(),
-            packed_non_mapped * 4
+            non_mapped_elems * 4
         );
-        let packed_layer =
-            3 * 16 * 16 / 4 + 16 * 16 / 4 + 32 * 16 / 4 + 32 * 16 / 4 + 16 * 32 / 4 + 4 * 16;
         assert_eq!(
             loader
                 .layer_sizes_in_bytes(&config, DType::F32, 4, None)
                 .unwrap(),
-            vec![packed_layer * 4; cfg.n_layer]
+            vec![per_layer_elems * 4; cfg.n_layer]
         );
     }
 
@@ -833,6 +863,421 @@ mod tests {
             "identical inputs must cosine to 1"
         );
         assert!(cos(&e1, &e2)? < 0.999, "distinct inputs must differ");
+        Ok(())
+    }
+
+    // Padding masking: in a batch with varying lengths, pad tokens (pad_token_id) must not
+    // leak into the real-token outputs. The real positions of a padded row must match the
+    // same sequence run on its own (unpadded), because attention to pad keys is masked out.
+    #[test]
+    fn nomic_bert_padding_mask_batched() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = toy_config(); // pad_token_id = Some(0)
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_checkpoint(&cfg, dir.path())?;
+        let model = load_toy(&path, &cfg, &device)?;
+        let flash = FlashParams::empty(true);
+
+        // Row 0: three real tokens then two pads. Row 1: five real tokens.
+        let batch = Tensor::from_vec(vec![1u32, 2, 3, 0, 0, 4, 5, 6, 7, 8], (2, 5), &device)?;
+        let hidden = model.forward(&batch, &flash)?;
+        assert_eq!(hidden.dims3()?, (2, 5, cfg.n_embd));
+        assert!(hidden
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|x| x.is_finite()));
+
+        // Standalone short sequence (no padding) for row 0's real tokens.
+        let short = Tensor::from_vec(vec![1u32, 2, 3], (1, 3), &device)?;
+        let short_hidden = model.forward(&short, &flash)?;
+
+        let batched_row0 = hidden.i(0)?.narrow(0, 0, 3)?; // (3, hidden)
+        let standalone = short_hidden.i(0)?; // (3, hidden)
+        let diff = (batched_row0 - standalone)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < 1e-4,
+            "pad tokens leaked into real-token outputs (max diff {diff})"
+        );
+
+        // Determinism: the same batched input must produce identical outputs on a second run.
+        let batch_alt = Tensor::from_vec(vec![1u32, 2, 3, 0, 0, 4, 5, 6, 7, 8], (2, 5), &device)?;
+        let h2 = model.forward(&batch_alt, &flash)?;
+        let d2 = (hidden - h2)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(d2 < 1e-6, "forward must be deterministic");
+        Ok(())
+    }
+
+    // Interleaved RoPE (rotary_emb_interleaved = true) must run and produce different
+    // outputs than the default NeoX layout on the same weights (different rotation pairing).
+    #[test]
+    fn nomic_bert_interleaved_rotary() -> Result<()> {
+        let device = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+
+        let mut cfg_neox = toy_config();
+        cfg_neox.rotary_emb_interleaved = false;
+        let path_neox = write_checkpoint(&cfg_neox, dir.path())?;
+        let model_neox = load_toy(&path_neox, &cfg_neox, &device)?;
+
+        let mut cfg_ilv = toy_config();
+        cfg_ilv.rotary_emb_interleaved = true;
+        // Same weights (write_checkpoint is seed-deterministic and bias-flag independent).
+        let path_ilv = dir.path().join("ilv.safetensors");
+        {
+            let src = write_checkpoint(&cfg_ilv, dir.path())?;
+            std::fs::copy(&src, &path_ilv).map_err(hanzo_ml::Error::wrap)?;
+        }
+        let model_ilv = load_toy(&path_ilv, &cfg_ilv, &device)?;
+
+        let flash = FlashParams::empty(true);
+        let ids = Tensor::from_vec(vec![1u32, 2, 3, 4, 5], (1, 5), &device)?;
+        let h_neox = model_neox.forward(&ids, &flash)?;
+        let h_ilv = model_ilv.forward(&ids, &flash)?;
+        assert!(h_ilv
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|x| x.is_finite()));
+        let diff = (h_neox - h_ilv)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            diff > 1e-4,
+            "interleaved RoPE must differ from NeoX on the same weights (diff {diff})"
+        );
+        Ok(())
+    }
+
+    // Hand-computed interleaved (GPT-J style) RoPE: adjacent pairs (x0,x1),(x2,x3) rotate at
+    // inv_freq [1, 1/sqrt(1000)] for head_dim 4, base 1000.
+    #[test]
+    fn rotary_matches_hand_computed_interleaved() -> Result<()> {
+        let device = Device::Cpu;
+        let rope = RotaryEmbedding::new_partial(1000.0, 4, 8, &device, false, DType::F32)?;
+        let (cos, sin) = rope.get_cos_sin()?;
+        let cos = cos.narrow(0, 0, 2)?;
+        let sin = sin.narrow(0, 0, 2)?;
+        let q = Tensor::from_vec(
+            vec![1f32, 2., 3., 4., 5., 6., 7., 8.],
+            (1, 1, 2, 4),
+            &device,
+        )?;
+        let (q_rot, _) = crate::layers::apply_rotary_selected_qk(&q, &q, &cos, &sin, false)?;
+        let got = q_rot.flatten_all()?.to_vec1::<f32>()?;
+
+        // Position 0: angle 0 -> unchanged.
+        let expect0 = [1., 2., 3., 4.];
+        // Position 1: pair (5,6) at angle 1, pair (7,8) at angle 1/sqrt(1000).
+        let (c0, s0) = (1f32.cos(), 1f32.sin());
+        let angle1 = 1f32 / 1000f32.sqrt();
+        let (c1, s1) = (angle1.cos(), angle1.sin());
+        let (a, b, c, d) = (5f32, 6f32, 7f32, 8f32);
+        let expect1 = [
+            a * c0 - b * s0,
+            b * c0 + a * s0,
+            c * c1 - d * s1,
+            d * c1 + c * s1,
+        ];
+        for (i, (g, e)) in got
+            .iter()
+            .zip(expect0.iter().chain(expect1.iter()))
+            .enumerate()
+        {
+            assert!(
+                (g - e).abs() < 1e-5,
+                "interleaved rotary mismatch at {i}: got {g}, expected {e}"
+            );
+        }
+        Ok(())
+    }
+
+    // Bias flags: with qkv_proj_bias/mlp_fc1_bias/mlp_fc2_bias = true the model must load the
+    // bias tensors and actually use them (outputs differ from the bias-free model on the same
+    // weight values).
+    #[test]
+    fn nomic_bert_bias_flags() -> Result<()> {
+        let device = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+
+        let cfg_free = toy_config(); // all bias flags false
+        let path_free = write_checkpoint(&cfg_free, dir.path())?;
+        let model_free = load_toy(&path_free, &cfg_free, &device)?;
+
+        let mut cfg_bias = toy_config();
+        cfg_bias.qkv_proj_bias = true;
+        cfg_bias.mlp_fc1_bias = true;
+        cfg_bias.mlp_fc2_bias = true;
+        let path_bias = dir.path().join("bias.safetensors");
+        {
+            let src = write_checkpoint(&cfg_bias, dir.path())?;
+            std::fs::copy(&src, &path_bias).map_err(hanzo_ml::Error::wrap)?;
+        }
+        let model_bias = load_toy(&path_bias, &cfg_bias, &device)?;
+
+        let flash = FlashParams::empty(true);
+        let ids = Tensor::from_vec(vec![1u32, 2, 3, 4, 5], (1, 5), &device)?;
+        let h_free = model_free.forward(&ids, &flash)?;
+        let h_bias = model_bias.forward(&ids, &flash)?;
+        assert_eq!(h_bias.dims3()?, (1, 5, cfg_bias.n_embd));
+        assert!(h_bias
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|x| x.is_finite()));
+        let diff = (h_free - h_bias)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            diff > 1e-4,
+            "bias tensors must affect the output (diff {diff})"
+        );
+        Ok(())
+    }
+
+    // Constructor validation: invalid configs must be rejected with an error, not panic.
+    #[test]
+    fn nomic_bert_constructor_validation() -> Result<()> {
+        let device = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        // A valid toy checkpoint; validation bails before any weight is read, so the weights
+        // themselves are irrelevant for these error cases.
+        let path = write_checkpoint(&toy_config(), dir.path())?;
+
+        let try_new = |cfg: &NomicBertConfig, attn: AttentionImplementation| -> Result<()> {
+            let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
+                vec![path.clone()],
+                Vec::new(),
+                Some(DType::F32),
+                &device,
+                vec![None],
+                true,
+                None,
+                |_| true,
+                Arc::new(|_| crate::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+            )?;
+            let metadata = loading_metadata(&device, cfg.n_layer)?;
+            NomicBertEmbeddingModel::new(cfg, vb, false, metadata, attn)?;
+            Ok(())
+        };
+
+        let mut cfg = toy_config();
+        cfg.prenorm = true;
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "prenorm must be rejected"
+        );
+
+        let mut cfg = toy_config();
+        cfg.activation_function = "gelu".to_string();
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "non-swiglu must be rejected"
+        );
+
+        let cfg = toy_config();
+        assert!(
+            try_new(&cfg, AttentionImplementation::PagedAttention).is_err(),
+            "non-Eager attention must be rejected"
+        );
+
+        let mut cfg = toy_config();
+        cfg.rotary_emb_fraction = 0.0; // rotary_dim 0
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "zero rotary fraction must be rejected"
+        );
+
+        let mut cfg = toy_config();
+        cfg.rotary_emb_fraction = 0.3; // head_dim 4 * 0.3 = 1 (odd) -> rejected
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "odd rotary dim must be rejected"
+        );
+
+        let mut cfg = toy_config();
+        cfg.n_head = 0;
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "n_head = 0 must be rejected"
+        );
+
+        let mut cfg = toy_config();
+        cfg.n_embd = 0;
+        cfg.n_head = 0;
+        assert!(
+            try_new(&cfg, AttentionImplementation::Eager).is_err(),
+            "(n_embd=0, n_head=0) must be rejected"
+        );
+
+        // The loader's model_config must also reject a zero n_head instead of panicking.
+        use crate::pipeline::{DeviceMappedModelLoader, NomicBertLoader};
+        let mut cfg = toy_config();
+        cfg.n_head = 0;
+        let config = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            NomicBertLoader.model_config(&config).is_err(),
+            "model_config must reject n_head = 0"
+        );
+        Ok(())
+    }
+
+    // Numerical parity against an independent scalar f32 reference for a tiny 1-layer model:
+    // embeddings + emb_ln, fused Wqkv + NeoX RoPE + scaled dot-product attention + out_proj,
+    // post-norm residual, SwiGLU MLP, post-norm residual.
+    #[test]
+    fn nomic_bert_matches_scalar_reference() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = NomicBertConfig {
+            vocab_size: 8,
+            n_embd: 4,
+            n_layer: 1,
+            n_head: 2,
+            n_inner: 8,
+            n_positions: 8,
+            type_vocab_size: 2,
+            layer_norm_epsilon: 1e-12,
+            rotary_emb_fraction: 1.0,
+            rotary_emb_base: 1000.0,
+            rotary_emb_interleaved: false,
+            activation_function: "swiglu".to_string(),
+            qkv_proj_bias: false,
+            mlp_fc1_bias: false,
+            mlp_fc2_bias: false,
+            prenorm: false,
+            pad_token_id: Some(0),
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_checkpoint(&cfg, dir.path())?;
+        let model = load_toy(&path, &cfg, &device)?;
+
+        let ids = [1usize, 2, 3];
+        let seq = ids.len();
+        let h = cfg.n_embd;
+        let nh = cfg.n_head;
+        let hd = h / nh; // 2
+        let input = Tensor::from_vec(
+            ids.iter().map(|&x| x as u32).collect::<Vec<_>>(),
+            (1, seq),
+            &device,
+        )?;
+        let got = model
+            .forward(&input, &FlashParams::empty(true))?
+            .i(0)?
+            .to_vec2::<f32>()?; // (seq, h)
+
+        // Load the checkpoint tensors for the reference.
+        let ts = safetensors::load(&path, &device)?;
+        let v2 = |k: &str| -> Result<Vec<Vec<f32>>> { ts[k].to_vec2::<f32>() };
+        let v1 = |k: &str| -> Result<Vec<f32>> { ts[k].to_vec1::<f32>() };
+        let word = v2("embeddings.word_embeddings.weight")?;
+        let ttype = v2("embeddings.token_type_embeddings.weight")?;
+        let ln_w = v1("emb_ln.weight")?;
+        let ln_b = v1("emb_ln.bias")?;
+        let p = "encoder.layers.0";
+        let wqkv = v2(&format!("{p}.attn.Wqkv.weight"))?;
+        let out_proj = v2(&format!("{p}.attn.out_proj.weight"))?;
+        let fc11 = v2(&format!("{p}.mlp.fc11.weight"))?;
+        let fc12 = v2(&format!("{p}.mlp.fc12.weight"))?;
+        let fc2 = v2(&format!("{p}.mlp.fc2.weight"))?;
+        let n1w = v1(&format!("{p}.norm1.weight"))?;
+        let n1b = v1(&format!("{p}.norm1.bias"))?;
+        let n2w = v1(&format!("{p}.norm2.weight"))?;
+        let n2b = v1(&format!("{p}.norm2.bias"))?;
+
+        let matmul = |w: &[Vec<f32>], x: &[f32]| -> Vec<f32> {
+            w.iter()
+                .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        let layernorm = |x: &[f32], w: &[f32], b: &[f32]| -> Vec<f32> {
+            let n = x.len() as f32;
+            let mean = x.iter().sum::<f32>() / n;
+            let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+            let inv = 1.0 / (var + cfg.layer_norm_epsilon as f32).sqrt();
+            x.iter()
+                .zip(w)
+                .zip(b)
+                .map(|((v, w), b)| (v - mean) * inv * w + b)
+                .collect()
+        };
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+
+        // Embeddings + emb_ln.
+        let mut x: Vec<Vec<f32>> = ids
+            .iter()
+            .map(|&id| {
+                let e: Vec<f32> = word[id].iter().zip(&ttype[0]).map(|(a, b)| a + b).collect();
+                layernorm(&e, &ln_w, &ln_b)
+            })
+            .collect();
+
+        // Attention. inv_freq[0] = base^0 = 1 for rotary_dim = head_dim = 2.
+        let mut q = vec![vec![vec![0f32; hd]; seq]; nh];
+        let mut k = vec![vec![vec![0f32; hd]; seq]; nh];
+        let mut v = vec![vec![vec![0f32; hd]; seq]; nh];
+        for t in 0..seq {
+            let qkv = matmul(&wqkv, &x[t]);
+            for head in 0..nh {
+                for d in 0..hd {
+                    q[head][t][d] = qkv[head * hd + d];
+                    k[head][t][d] = qkv[h + head * hd + d];
+                    v[head][t][d] = qkv[2 * h + head * hd + d];
+                }
+                // NeoX rotate-half on the full head_dim (rotary_dim = hd = 2): pair (0,1).
+                let angle = t as f32; // position * inv_freq[0]
+                let (c, s) = (angle.cos(), angle.sin());
+                let (q0, q1) = (q[head][t][0], q[head][t][1]);
+                q[head][t][0] = q0 * c - q1 * s;
+                q[head][t][1] = q1 * c + q0 * s;
+                let (k0, k1) = (k[head][t][0], k[head][t][1]);
+                k[head][t][0] = k0 * c - k1 * s;
+                k[head][t][1] = k1 * c + k0 * s;
+            }
+        }
+        let scale = (hd as f32).sqrt();
+        let mut context = vec![vec![0f32; h]; seq];
+        for head in 0..nh {
+            for t in 0..seq {
+                let mut scores = vec![0f32; seq];
+                for s in 0..seq {
+                    let dot: f32 = (0..hd).map(|d| q[head][t][d] * k[head][s][d]).sum();
+                    scores[s] = dot / scale; // no padding -> zero mask bias
+                }
+                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|v| (v - m).exp()).collect();
+                let z: f32 = exps.iter().sum();
+                for d in 0..hd {
+                    let val: f32 = (0..seq).map(|s| exps[s] / z * v[head][s][d]).sum();
+                    context[t][head * hd + d] = val;
+                }
+            }
+        }
+        // out_proj + residual + norm1.
+        for t in 0..seq {
+            let attn_out = matmul(&out_proj, &context[t]);
+            let r: Vec<f32> = x[t].iter().zip(&attn_out).map(|(a, b)| a + b).collect();
+            x[t] = layernorm(&r, &n1w, &n1b);
+        }
+        // SwiGLU MLP + residual + norm2.
+        for xt in x.iter_mut() {
+            let up = matmul(&fc11, xt);
+            let gate = matmul(&fc12, xt);
+            let hidden: Vec<f32> = up.iter().zip(&gate).map(|(u, g)| u * silu(*g)).collect();
+            let mlp_out = matmul(&fc2, &hidden);
+            let r: Vec<f32> = xt.iter().zip(&mlp_out).map(|(a, b)| a + b).collect();
+            *xt = layernorm(&r, &n2w, &n2b);
+        }
+
+        for t in 0..seq {
+            for d in 0..h {
+                let diff = (got[t][d] - x[t][d]).abs();
+                assert!(
+                    diff < 1e-4,
+                    "reference parity mismatch at token {t} dim {d}: got {}, expected {} (diff {diff})",
+                    got[t][d], x[t][d]
+                );
+            }
+        }
         Ok(())
     }
 
