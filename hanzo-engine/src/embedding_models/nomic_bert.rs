@@ -911,6 +911,53 @@ mod tests {
         Ok(())
     }
 
+    // Pooling and normalization on a padded batch: the pooled+normalized embedding of a
+    // padded row (real tokens only, pads excluded from the mean) must match the embedding
+    // of the same sequence run unpadded.
+    #[test]
+    fn nomic_bert_pooled_padded_matches_unpadded() -> Result<()> {
+        let device = Device::Cpu;
+        let cfg = toy_config(); // pad_token_id = Some(0)
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_checkpoint(&cfg, dir.path())?;
+        let model = load_toy(&path, &cfg, &device)?;
+        let flash = FlashParams::empty(true);
+
+        // Batch of two rows: row 0 has 3 real tokens + 2 pads; row 1 has 5 real tokens.
+        let batch = Tensor::from_vec(vec![1u32, 2, 3, 0, 0, 4, 5, 6, 7, 8], (2, 5), &device)?;
+        let hidden = model.forward(&batch, &flash)?;
+
+        // Pool row 0 over its 3 real tokens and normalize (keep the batch dim).
+        let row0_real = hidden.i(0)?.narrow(0, 0, 3)?.unsqueeze(0)?;
+        let pooled_padded = mean_pool_norm(&row0_real)?;
+
+        // Same 3 tokens run alone (no padding).
+        let short = Tensor::from_vec(vec![1u32, 2, 3], (1, 3), &device)?;
+        let short_hidden = model.forward(&short, &flash)?;
+        let pooled_unpadded = mean_pool_norm(&short_hidden)?;
+
+        let diff = (pooled_padded - pooled_unpadded.clone())?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < 1e-4,
+            "pooled padded embedding differs from unpadded (max diff {diff})"
+        );
+
+        // The normalized embedding must have unit L2 norm.
+        let norm = pooled_unpadded
+            .sqr()?
+            .sum_all()?
+            .sqrt()?
+            .to_scalar::<f32>()?;
+        assert!(
+            (norm - 1.0).abs() < 1e-4,
+            "embedding must be unit norm, got {norm}"
+        );
+        Ok(())
+    }
+
     // Interleaved RoPE (rotary_emb_interleaved = true) must run and produce different
     // outputs than the default NeoX layout on the same weights (different rotation pairing).
     #[test]
