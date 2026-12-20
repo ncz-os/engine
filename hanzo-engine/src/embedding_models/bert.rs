@@ -69,6 +69,11 @@ pub struct BertConfig {
     /// HF `model_type` (e.g. "bert", "roberta", "xlm-roberta"); selects the
     /// position-id scheme. Absent means classic BERT.
     pub model_type: Option<String>,
+    /// HF `architectures` entry (e.g. "XLMRobertaModel", "RobertaModel"). The
+    /// loader records the dispatched architecture here so the position-id scheme
+    /// is still correct when `config.json` omits or misspells `model_type`.
+    #[serde(default)]
+    pub architecture: Option<String>,
 }
 
 /// How position ids are built: classic BERT counts every slot from 0;
@@ -79,18 +84,90 @@ enum PositionIdMode {
     Roberta { padding_idx: usize },
 }
 
+/// The RoBERTa/XLM-R family shares one position-id scheme and one implicit pad
+/// token (HF defaults `pad_token_id` to 1 for both).
+const DEFAULT_ROBERTA_PAD_TOKEN_ID: usize = 1;
+
+fn is_roberta_family_name(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    // An `architectures` entry carries the HF class suffix (`XLMRobertaModel`,
+    // `RobertaForMaskedLM`); compare the family name without it.
+    let family = ["formaskedlm", "model"]
+        .iter()
+        .find_map(|suffix| normalized.strip_suffix(suffix))
+        .unwrap_or(&normalized);
+    matches!(family, "roberta" | "xlmroberta")
+}
+
 impl BertConfig {
+    /// Parse a `config.json` payload, recording the first `architectures` entry
+    /// in `architecture` when the payload does not spell a RoBERTa-family
+    /// `model_type`. The loader decides the position-id scheme, so a
+    /// checkpoint that omits or misspells `model_type` but was dispatched
+    /// through `XLMRobertaModel`/`RobertaModel` still gets RoBERTa positions.
+    pub fn from_json(config: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct ArchitectureHint {
+            #[serde(default)]
+            architectures: Vec<String>,
+        }
+        let mut cfg: Self = serde_json::from_str(config).map_err(hanzo_ml::Error::msg)?;
+        if cfg.architecture.is_none() {
+            let hint: ArchitectureHint =
+                serde_json::from_str(config).map_err(hanzo_ml::Error::msg)?;
+            cfg.architecture = hint.architectures.into_iter().next();
+        }
+        Ok(cfg)
+    }
+
     fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
     }
 
+    /// The model-type / architecture names carried by the config, lower-cased
+    /// with separators stripped, for family sniffing.
+    fn declared_names(&self) -> Vec<String> {
+        [self.model_type.as_deref(), self.architecture.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|name| {
+                name.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// True when the config names the RoBERTa / XLM-RoBERTa family via either
+    /// `model_type` or the dispatched `architecture`.
+    fn is_roberta(&self) -> bool {
+        self.declared_names()
+            .iter()
+            .any(|name| is_roberta_family_name(name))
+    }
+
+    /// The effective pad token id for every consumer (position ids, attention
+    /// masking). RoBERTa/XLM-R configs that omit `pad_token_id` use HF's
+    /// default of 1; classic BERT configs get `None` (no masking) unless set.
+    fn effective_pad_token_id(&self) -> Option<usize> {
+        self.pad_token_id
+            .or_else(|| self.is_roberta().then_some(DEFAULT_ROBERTA_PAD_TOKEN_ID))
+    }
+
     fn position_id_mode(&self) -> PositionIdMode {
-        match self.model_type.as_deref() {
-            Some("roberta") | Some("xlm-roberta") => PositionIdMode::Roberta {
-                // HF defaults `pad_token_id` to 1 for both families.
-                padding_idx: self.pad_token_id.unwrap_or(1),
-            },
-            _ => PositionIdMode::Bert,
+        if self.is_roberta() {
+            PositionIdMode::Roberta {
+                padding_idx: self
+                    .effective_pad_token_id()
+                    .unwrap_or(DEFAULT_ROBERTA_PAD_TOKEN_ID),
+            }
+        } else {
+            PositionIdMode::Bert
         }
     }
 }
@@ -102,12 +179,28 @@ impl BertConfig {
 /// (so with `padding_idx = 1` the first real token is at position 2, not 1), while
 /// every padding token is pinned to `padding_idx`. This is the documented RoBERTa/
 /// XLM-R behavior and is what `BAAI/bge-m3` expects; do not "fix" it to start at 1.
+///
+/// `input_ids` may be any index dtype the embedding lookup accepts (U8, U32 or
+/// I64); the comparison runs in I64 so the pad sentinel cannot wrap or truncate
+/// for any of them, and the counting is done in F32 (cumsum is a matmul, which
+/// supports float storage only) before the result is cast back to U32 for the
+/// lookup.
 fn roberta_position_ids(input_ids: &Tensor, padding_idx: usize) -> Result<Tensor> {
-    let mask = input_ids.ne(padding_idx as u32)?.to_dtype(DType::F32)?;
+    let padding_idx = index_as_i64(padding_idx, "padding_idx")?;
+    let ids = input_ids.to_dtype(DType::I64)?;
+    let mask = ids.ne(padding_idx)?.to_dtype(DType::F32)?;
     let incremental = mask.cumsum(1)?;
     (incremental * mask)?
         .affine(1.0, padding_idx as f64)?
         .to_dtype(DType::U32)
+}
+
+/// Widen a token id to I64 for dtype-agnostic `ne` comparisons against an index
+/// tensor; rejects ids that cannot be represented as an i64 index.
+fn index_as_i64(value: usize, what: &str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        hanzo_ml::Error::Msg(format!("{what} {value} does not fit in an i64 index")).bt()
+    })
 }
 
 /// BERT embeddings: word + position + token_type + LayerNorm
@@ -466,10 +559,12 @@ impl BertEmbeddingModel {
     fn make_attention_mask(&self, input_ids: &Tensor) -> Result<Option<Tensor>> {
         let (batch_size, seq_len) = input_ids.dims2()?;
 
-        // Create mask based on pad_token_id if available
-        let attention_mask = if let Some(pad_id) = self.cfg.pad_token_id {
+        // Create mask based on the effective pad token id (same helper the
+        // position ids use, so both agree on the padding token).
+        let attention_mask = if let Some(pad_id) = self.cfg.effective_pad_token_id() {
+            let pad_id = index_as_i64(pad_id, "pad_token_id")?;
             // 1 for real tokens, 0 for padding
-            let mask = input_ids.ne(pad_id as u32)?;
+            let mask = input_ids.to_dtype(DType::I64)?.ne(pad_id)?;
             mask.to_dtype(DType::F32)?
         } else {
             // No padding - all ones
@@ -733,6 +828,30 @@ mod tests {
             pos.to_vec2::<u32>()?,
             vec![vec![0, 1, 2, 0], vec![1, 2, 0, 0]]
         );
+
+        // The formula must not depend on the input_ids dtype: the embedding lookup
+        // accepts U8, U32 and I64 indices, so all three must produce identical ids.
+        let as_u8 = Tensor::from_vec(
+            vec![0u8, 5, 6, 2, 0, 5, 1, 1, 1, 1, 1, 1, 0, 1, 5, 6],
+            (4, 4),
+            &device,
+        )?;
+        let as_i64 = Tensor::from_vec(
+            vec![0i64, 5, 6, 2, 0, 5, 1, 1, 1, 1, 1, 1, 0, 1, 5, 6],
+            (4, 4),
+            &device,
+        )?;
+        let expected = vec![
+            vec![2, 3, 4, 5],
+            vec![2, 3, 1, 1],
+            vec![1, 1, 1, 1],
+            vec![2, 1, 3, 4],
+        ];
+        assert_eq!(roberta_position_ids(&as_u8, 1)?.to_vec2::<u32>()?, expected);
+        assert_eq!(
+            roberta_position_ids(&as_i64, 1)?.to_vec2::<u32>()?,
+            expected
+        );
         Ok(())
     }
 
@@ -755,6 +874,7 @@ mod tests {
             type_vocab_size: 1,
             pad_token_id: Some(1),
             model_type: Some("xlm-roberta".to_string()),
+            architecture: None,
         };
         let flash = FlashParams::empty(true);
         let ids = Tensor::from_vec(vec![0u32, 5, 6, 2], (1, 4), &device)?;
@@ -816,6 +936,7 @@ mod tests {
             type_vocab_size: 1,
             pad_token_id: Some(1),
             model_type: Some("xlm-roberta".to_string()),
+            architecture: None,
         };
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let path = write_checkpoint(&cfg, dir.path(), "roberta.")?;
@@ -858,6 +979,45 @@ mod tests {
             pooled.to_vec2::<f32>()?,
             hidden.i((.., 0, ..))?.to_vec2::<f32>()?
         );
+
+        // Leading padding must not move the representations of the real tokens:
+        // the pad columns are masked out of attention and pinned to padding_idx,
+        // so a sequence run with and without leading padding produces the same
+        // hidden state for every non-pad token position.
+        // Row 0 is `[1, 1, 5, 6]`; the unpadded `[5, 6]` is its last two columns.
+        let unpadded = Tensor::from_vec(vec![5u32, 6], (1, 2), &device)?;
+        let unpadded_hidden = model.forward(&unpadded, &flash)?;
+        let padded_tokens = hidden.i((0, 2..4, ..))?;
+        let unpadded_tokens = unpadded_hidden.i((0, .., ..))?;
+        let token_diff = (padded_tokens - unpadded_tokens)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            token_diff < 1e-4,
+            "leading padding must not change non-pad token states (diff {token_diff})"
+        );
+
+        // The full-sequence (mean-pooled) embedding must also be equal with and
+        // without leading padding, once the pad positions are masked out of the
+        // pool (sentence-transformers "mean" pooling weights by the attention mask).
+        let mean_ignore_pad = |hidden: &Tensor, mask: &[f32]| -> Result<Tensor> {
+            let (_, seq_len, _) = hidden.dims3()?;
+            let weights = Tensor::from_vec(mask.to_vec(), (1, seq_len, 1), &device)?;
+            let weighted = hidden.broadcast_mul(&weights)?;
+            let total: f32 = mask.iter().sum();
+            weighted.sum(1)?.affine(1.0 / f64::from(total), 0.0)
+        };
+        let pad_embedding = mean_ignore_pad(&hidden, &[0.0, 0.0, 1.0, 1.0])?.i((0, ..))?;
+        let unpadded_embedding = mean_ignore_pad(&unpadded_hidden, &[1.0, 1.0])?.i((0, ..))?;
+        let embedding_diff = (pad_embedding - unpadded_embedding)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            embedding_diff < 1e-4,
+            "leading padding must not change the mean-pooled embedding (diff {embedding_diff})"
+        );
         Ok(())
     }
 
@@ -876,6 +1036,7 @@ mod tests {
             type_vocab_size: 2,
             pad_token_id: Some(0),
             model_type: None,
+            architecture: None,
         };
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let path = write_checkpoint(&cfg, dir.path(), "")?;
@@ -978,6 +1139,75 @@ mod tests {
         assert_eq!(
             roberta.position_id_mode(),
             PositionIdMode::Roberta { padding_idx: 1 }
+        );
+
+        // model_type is matched case-insensitively and with either spelling
+        // ("xlm-roberta" / "xlm_roberta" / "XLM-RoBERTa").
+        for model_type in ["xlm-roberta", "xlm_roberta", "XLM-RoBERTa", "RoBerta"] {
+            let cfg: BertConfig =
+                serde_json::from_str(&format!(r#"{{"model_type": "{model_type}"}}"#)).unwrap();
+            assert_eq!(
+                cfg.position_id_mode(),
+                PositionIdMode::Roberta { padding_idx: 1 },
+                "model_type {model_type} must select RoBERTa positions"
+            );
+        }
+
+        // The dispatch path records the architecture from `architectures`, so a
+        // RoBERTa-family checkpoint whose config omits or misspells model_type
+        // still gets RoBERTa position ids instead of silently falling back to
+        // classic BERT positions.
+        let no_model_type: BertConfig =
+            BertConfig::from_json(r#"{"architectures": ["XLMRobertaModel"], "pad_token_id": 1}"#)
+                .unwrap();
+        assert_eq!(
+            no_model_type.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+        let roberta_arch: BertConfig =
+            BertConfig::from_json(r#"{"architectures": ["RobertaModel"]}"#).unwrap();
+        assert_eq!(
+            roberta_arch.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+        let misspelled: BertConfig = BertConfig::from_json(
+            r#"{"architectures": ["XLMRobertaForMaskedLM"], "model_type": "xlm_robert"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            misspelled.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+        let bert_arch: BertConfig =
+            BertConfig::from_json(r#"{"architectures": ["BertModel"], "pad_token_id": 0}"#)
+                .unwrap();
+        assert_eq!(bert_arch.position_id_mode(), PositionIdMode::Bert);
+    }
+
+    #[test]
+    fn roberta_pad_token_default_is_shared() {
+        // A RoBERTa/XLM-R config that omits pad_token_id falls back to HF's
+        // default of 1 for both the position ids and attention masking.
+        let cfg = BertConfig::from_json(r#"{"model_type": "xlm-roberta"}"#).unwrap();
+        assert_eq!(cfg.effective_pad_token_id(), Some(1));
+        assert_eq!(
+            cfg.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+
+        // Classic BERT without pad_token_id keeps no masking (None) and the
+        // arange position scheme.
+        let bert = BertConfig::from_json(r#"{"model_type": "bert"}"#).unwrap();
+        assert_eq!(bert.effective_pad_token_id(), None);
+        assert_eq!(bert.position_id_mode(), PositionIdMode::Bert);
+
+        // An explicit pad_token_id always wins for both consumers.
+        let explicit =
+            BertConfig::from_json(r#"{"model_type": "roberta", "pad_token_id": 0}"#).unwrap();
+        assert_eq!(explicit.effective_pad_token_id(), Some(0));
+        assert_eq!(
+            explicit.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 0 }
         );
     }
 }

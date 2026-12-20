@@ -917,7 +917,7 @@ impl EmbeddingModelLoader for BertLoader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn EmbeddingModel + Send + Sync>> {
-        let cfg: BertConfig = serde_json::from_str(config)?;
+        let cfg = BertConfig::from_json(config)?;
 
         Ok(Box::new(BertEmbeddingModel::new(
             &cfg,
@@ -934,7 +934,7 @@ impl EmbeddingModelLoader for BertLoader {
         Ok(false)
     }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        let cfg: BertConfig = serde_json::from_str(config)?;
+        let cfg = BertConfig::from_json(config)?;
         Ok(Box::new(cfg))
     }
 }
