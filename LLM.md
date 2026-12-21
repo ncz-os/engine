@@ -711,10 +711,15 @@ See `docs/src/content/docs/` for detailed documentation on specific models and f
 
 ## Embeddings
 
-- **Path**: `/v1/embeddings` (hanzo-server-core `embeddings.rs`) sends each input as its own sequence;
-  the scheduler buckets sequences by exact length, so an embedding batch never holds padding and
-  pooling reads every position (`embedding_models/layers.rs`). The model's token states pass through
-  the sentence-transformers modules of `modules.json` (Pooling, Dense, Normalize).
+- `/v1/embeddings` sends one sequence per input. The scheduler groups equal lengths by default.
+  CPU BERT with a pad id and CPU Qwen3 can group short prompts in 16-token buckets up to 64 tokens
+  when pooling comes first. Pad only to the longest member. XLM-R needs its configured pad id
+  because zero is a real token. Qwen3 hides right padding causally. Pool each real prefix before
+  applying the remaining sentence-transformers modules to the batch.
+- CPU BERT and full causal Qwen3 attention use `embedding_models/cpu_attention.rs`. A 2,503-token
+  input with 16 heads would materialize 100 million scores per layer. Parallelize over heads and
+  64 query rows, normalize in FP32 and reuse each tile for the value product. Each GEMM inside
+  that parallel loop runs single-threaded. Sliding-window Qwen3 stays on the regular SDPA path.
 - **Pooling** reads both `1_Pooling/config.json` layouts: sentence-transformers 6
   (`embedding_dimension`, `pooling_mode` a mode or a list) and the older `pooling_mode_*` flags.
   An unsupported setting (`include_prompt: false`, no mode) fails at load, not at the first request.

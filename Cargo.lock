@@ -3353,6 +3353,7 @@ dependencies = [
  "float8",
  "futures",
  "galil-seiferas",
+ "gemm",
  "half",
  "hanzo-3d",
  "hanzo-audio",

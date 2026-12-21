@@ -39,6 +39,11 @@ use serde::{de::Visitor, Deserialize, Deserializer, Serialize};
 use super::{AutoDeviceMapParams, DeviceMappedModelLoader};
 
 pub trait EmbeddingModel: IsqModel + AnyMoeBaseModelMixin {
+    /// Opt in to mixed-length batches only when right padding leaves real token states unchanged.
+    fn batch_pad_token(&self) -> Option<u32> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor>;
     fn device(&self) -> &Device;

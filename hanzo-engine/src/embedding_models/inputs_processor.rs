@@ -1,9 +1,7 @@
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-
-use std::{any::Any, fmt::Debug, sync::Arc};
+use std::{any::Any, sync::Arc};
 
 use anyhow::Result;
-use hanzo_ml::{Device, Tensor, WithDType};
+use hanzo_ml::{Device, Tensor};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -15,122 +13,60 @@ use crate::{
     sequence::Sequence,
 };
 
-fn _make_tensor_with_pad<D: WithDType>(
-    x: Vec<Vec<D>>,
-    max_len: usize,
-    pad: D,
-    device: &Device,
-) -> Result<Tensor> {
-    let mut padded_x = Vec::new();
-    for mut x_i in x {
-        assert!(x_i.len() <= max_len);
-        x_i.extend([pad].repeat(max_len - x_i.len()));
-        let shape = (x_i.len(),);
-        padded_x.push(Tensor::from_vec(x_i, shape, device)?);
-    }
-    Tensor::cat(&padded_x[..], 0).map_err(anyhow::Error::msg)
-}
-
-pub struct InputMetadata {
-    pub input: Tensor,
-    pub flash_meta: FlashParams,
-}
-
-pub struct InnerInputProcessorOutput {
-    pub inputs: InputMetadata,
-    pub seq_indices: Vec<usize>,
-}
-
-// chunk_offset_toks is the number of tokens by which the tokens are offset,
-// chunk_offset_toks / prompt_chunksize = number of batches
-#[allow(clippy::too_many_arguments)]
-pub fn make_prompt_chunk<T: WithDType + Debug>(
-    chunk_offset_toks: usize,
-    toks: Vec<&[T]>,
-    device: &Device,
-    mapper: Option<&dyn DeviceMapper>,
-    has_causal_attention: bool,
-    sliding_window: Option<usize>,
-) -> Result<InputMetadata> {
-    let max_len = toks
-        .iter()
-        .map(|seq| seq.len())
-        .max()
-        .expect("No sequences");
-    let padding_tok = T::zero();
-    // Pad each sequence by the padding token to the max len.
-    let mut seqs_tensors = Vec::new();
-    let flash_attn = crate::using_flash_attn();
-    let mut seqlens_q = if flash_attn { vec![0] } else { Vec::new() };
-    let mut seqlens_k = if flash_attn { vec![0] } else { Vec::new() };
-    for ctxt in toks {
-        let mut ctxt = ctxt.to_vec();
-        ctxt.extend(std::iter::repeat_n(
-            padding_tok,
-            max_len.saturating_sub(ctxt.len()),
-        ));
-
-        if flash_attn {
-            seqlens_q.push(ctxt.len() as u32);
-            seqlens_k.push((ctxt.len() + chunk_offset_toks) as u32);
-        }
-
-        seqs_tensors.push(Tensor::new(ctxt, device).unwrap().unsqueeze(0).unwrap());
-    }
-
-    let flash_meta = if flash_attn {
-        make_flash_params(
-            device,
-            mapper,
-            &seqlens_q,
-            &seqlens_k,
-            sliding_window,
-            has_causal_attention,
-        )?
-    } else {
-        FlashParams::empty(has_causal_attention)
-    };
-
-    let input = Tensor::cat(&seqs_tensors, 0).unwrap();
-
-    Ok(InputMetadata { input, flash_meta })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn get_prompt_input<T: WithDType + std::fmt::Debug>(
-    toks: Vec<&[T]>,
-    input_seqs: &[&mut Sequence],
-    device: &Device,
-    mapper: Option<&dyn DeviceMapper>,
-    has_causal_attention: bool,
-    sliding_window: Option<usize>,
-) -> Result<InnerInputProcessorOutput> {
-    let offset = input_seqs[0].token_offset();
-    make_prompt_chunk(
-        offset,
-        toks,
-        device,
-        mapper,
-        has_causal_attention,
-        sliding_window,
-    )
-    .map(|inputs| InnerInputProcessorOutput {
-        inputs,
-        seq_indices: (0..input_seqs.len()).collect(),
-    })
-}
-
-#[derive(Clone)]
 pub struct ModelInputs {
     pub input_ids: Tensor,
     pub flash_meta: FlashParams,
+    pub lengths: Option<Vec<usize>>,
 }
 
-pub struct EmbeddingInputsProcessor {
+#[derive(Clone)]
+pub struct EmbeddingProcessor {
     pub has_causal_attention: bool,
+    pub pad_token: Option<u32>,
 }
 
-impl InputsProcessor for EmbeddingInputsProcessor {
+impl EmbeddingProcessor {
+    pub fn make_prompt_chunk(
+        &self,
+        chunk_offset_toks: usize,
+        toks: &[&[u32]],
+        device: &Device,
+        mapper: Option<&dyn DeviceMapper>,
+    ) -> Result<ModelInputs> {
+        let width = toks
+            .iter()
+            .map(|seq| seq.len())
+            .max()
+            .expect("No sequences");
+        let lengths = (self.pad_token.is_some() && toks.iter().any(|seq| seq.len() != width))
+            .then(|| toks.iter().map(|seq| seq.len()).collect());
+        let mut ids = Vec::with_capacity(toks.len() * width);
+        for seq in toks {
+            ids.extend_from_slice(seq);
+            ids.resize(
+                ids.len() + (width - seq.len()),
+                self.pad_token.unwrap_or_default(),
+            );
+        }
+        let input_ids = Tensor::from_vec(ids, (toks.len(), width), device)?;
+        let flash_meta = if crate::using_flash_attn() {
+            let mut q = vec![u32::try_from(width)?; toks.len() + 1];
+            let mut k = vec![u32::try_from(width + chunk_offset_toks)?; toks.len() + 1];
+            q[0] = 0;
+            k[0] = 0;
+            make_flash_params(device, mapper, &q, &k, None, self.has_causal_attention)?
+        } else {
+            FlashParams::empty(self.has_causal_attention)
+        };
+        Ok(ModelInputs {
+            input_ids,
+            flash_meta,
+            lengths,
+        })
+    }
+}
+
+impl InputsProcessor for EmbeddingProcessor {
     fn process_inputs(
         &self,
         _: Option<Arc<Tokenizer>>,
@@ -148,32 +84,11 @@ impl InputsProcessor for EmbeddingInputsProcessor {
     ) -> Result<InputProcessorOutput> {
         assert!(is_prompt);
 
-        let metadata = get_prompt_input(
-            input_seqs
-                .iter()
-                .map(|seq| seq.get_toks())
-                .collect::<Vec<_>>(),
-            input_seqs,
-            device,
-            mapper,
-            self.has_causal_attention,
-            None,
-        )?;
-        let InnerInputProcessorOutput {
-            inputs:
-                InputMetadata {
-                    input: input_ids,
-                    flash_meta,
-                },
-            seq_indices,
-        } = metadata;
-        let inputs: Box<dyn Any> = Box::new(ModelInputs {
-            input_ids,
-            flash_meta,
-        });
+        let toks: Vec<_> = input_seqs.iter().map(|seq| seq.get_toks()).collect();
+        let inputs = self.make_prompt_chunk(input_seqs[0].token_offset(), &toks, device, mapper)?;
         Ok(InputProcessorOutput {
-            inputs,
-            seq_indices,
+            inputs: Box::new(inputs),
+            seq_indices: (0..input_seqs.len()).collect(),
         })
     }
 
@@ -182,15 +97,12 @@ impl InputsProcessor for EmbeddingInputsProcessor {
     }
 }
 
-pub struct EmbeddingProcessor {
-    pub has_causal_attention: bool,
-}
-
 impl Processor for EmbeddingProcessor {
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {
-        Arc::new(EmbeddingInputsProcessor {
-            has_causal_attention: self.has_causal_attention,
-        })
+        Arc::new(self.clone())
+    }
+    fn embedding_pad_token(&self) -> Option<u32> {
+        self.pad_token
     }
     fn get_special_tokens(&self) -> &[&'static str] {
         &[]

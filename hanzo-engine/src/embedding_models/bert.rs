@@ -12,6 +12,7 @@
 //! encoder but count position ids over non-padding tokens instead of every slot.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use super::cpu_attention::{self, Mask};
 use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
 use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig, Linear};
 use serde::{Deserialize, Serialize};
@@ -332,10 +333,46 @@ impl BertSelfAttention {
 
         tracing::debug!("After Q/K/V projection - query shape: {:?}", query.shape());
 
-        let query = self.transpose_for_scores(&query)?.contiguous()?;
-        let key = self.transpose_for_scores(&key)?.contiguous()?;
-        let value = self.transpose_for_scores(&value)?.contiguous()?;
+        let query = self.transpose_for_scores(&query)?;
+        let key = self.transpose_for_scores(&key)?;
+        let value = self.transpose_for_scores(&value)?;
+        let context = if query.device().is_cpu()
+            && query.dtype() != DType::F64
+            && !query.track_op()
+            && !key.track_op()
+            && !value.track_op()
+        {
+            cpu_attention::forward(
+                &query,
+                &key,
+                &value,
+                (self.attention_head_size as f32).sqrt().recip(),
+                Mask::Bidirectional(attention_mask),
+            )?
+        } else {
+            self.eager_attention(
+                &query.contiguous()?,
+                &key.contiguous()?,
+                &value.contiguous()?,
+                attention_mask,
+            )?
+        };
+        let context = context.transpose(1, 2)?;
+        let (batch_size, seq_len, _, _) = context.dims4()?;
+        context.reshape((
+            batch_size,
+            seq_len,
+            self.num_attention_heads * self.attention_head_size,
+        ))
+    }
 
+    fn eager_attention(
+        &self,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         tracing::debug!(
             "After transpose_for_scores - query shape: {:?}, key shape: {:?}",
             query.shape(),
@@ -360,14 +397,7 @@ impl BertSelfAttention {
 
         let attention_probs = hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?;
 
-        let context = attention_probs.matmul(&value)?;
-        let context = context.transpose(1, 2)?;
-        let (batch_size, seq_len, _, _) = context.dims4()?;
-        context.reshape((
-            batch_size,
-            seq_len,
-            self.num_attention_heads * self.attention_head_size,
-        ))
+        attention_probs.matmul(value)
     }
 }
 
@@ -587,6 +617,12 @@ impl BertEmbeddingModel {
 }
 
 impl EmbeddingModel for BertEmbeddingModel {
+    fn batch_pad_token(&self) -> Option<u32> {
+        self.cfg
+            .effective_pad_token_id()
+            .and_then(|id| u32::try_from(id).ok())
+    }
+
     fn forward(&self, input_ids: &Tensor, _flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
         tracing::debug!(
             "BertEmbeddingModel forward - input_ids shape: {:?}",

@@ -54,9 +54,7 @@ struct PoolingConfig {
     include_prompt: bool,
 }
 
-/// Pooling layer: each mode's `[batch, dim]` vector, concatenated in order. A batch holds
-/// sequences of one length and no padding (the scheduler buckets by length), so every token
-/// position is real.
+/// Concatenates pooling modes in order. The pipeline removes any batch padding before pooling.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(try_from = "PoolingConfig")]
 pub struct Pooling {

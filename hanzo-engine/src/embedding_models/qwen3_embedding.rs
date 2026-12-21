@@ -1,6 +1,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 /// Mistral LLM, https://github.com/mistralai/mistral-src
+use super::cpu_attention::{self, Mask};
 use crate::layers_masker::CausalMaskConfig;
 use hanzo_ml::{Device, Module, Result, Tensor};
 use hanzo_quant::{
@@ -198,14 +199,19 @@ impl Attention {
 
         (q, k) = self.rotary_emb.forward(&q, &k, seqlen_offsets)?;
 
-        let mut attn_output = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            attention_mask,
-            Some(flash_params),
-            &self.sdpa_params,
-        )?;
+        let mut attn_output =
+            if q.device().is_cpu() && matches!(attention_mask, AttentionMask::CausalFlash) {
+                cpu_attention::forward(&q, &k, &v, self.sdpa_params.softmax_scale, Mask::Causal)?
+            } else {
+                Sdpa.run_attention(
+                    &q,
+                    &k,
+                    &v,
+                    attention_mask,
+                    Some(flash_params),
+                    &self.sdpa_params,
+                )?
+            };
 
         attn_output = attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?;
         let res = self.o_proj.forward(&attn_output)?;
@@ -435,15 +441,24 @@ impl Model {
         let (bs, _seqlen) = input_ids.dims2()?;
         let seqlen_offsets = vec![0; bs];
 
-        let attention_mask = CausalMasker.make_causal_mask(
-            input_ids,
-            &NotACache,
-            xs.dtype(),
-            &CausalMaskConfig {
-                sliding_window: self.sliding_window,
-                ..Default::default()
-            },
-        )?;
+        let attention_mask = if input_ids.device().is_cpu()
+            && xs.dtype() != hanzo_ml::DType::F64
+            && self.sliding_window.is_none()
+            && !xs.track_op()
+            && self.mapper.get_unique_devices().iter().all(Device::is_cpu)
+        {
+            AttentionMask::CausalFlash
+        } else {
+            CausalMasker.make_causal_mask(
+                input_ids,
+                &NotACache,
+                xs.dtype(),
+                &CausalMaskConfig {
+                    sliding_window: self.sliding_window,
+                    ..Default::default()
+                },
+            )?
+        };
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
 
         for (i, layer) in self.layers.iter().enumerate() {
@@ -529,6 +544,11 @@ impl IsqModel for Model {
 }
 
 impl EmbeddingModel for Model {
+    fn batch_pad_token(&self) -> Option<u32> {
+        // Causal attention hides every token to the right of the real sequence.
+        Some(0)
+    }
+
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
         self.forward(input_ids, flash_params)
     }
