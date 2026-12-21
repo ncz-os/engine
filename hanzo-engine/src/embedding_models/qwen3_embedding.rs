@@ -199,6 +199,8 @@ impl Attention {
 
         (q, k) = self.rotary_emb.forward(&q, &k, seqlen_offsets)?;
 
+        // On CPU, `CausalFlash` comes only from `Model::forward`, which excludes F64
+        // and tracked tensors; `make_causal_mask` returns it on CUDA alone.
         let mut attn_output =
             if q.device().is_cpu() && matches!(attention_mask, AttentionMask::CausalFlash) {
                 cpu_attention::forward(&q, &k, &v, self.sdpa_params.softmax_scale, Mask::Causal)?

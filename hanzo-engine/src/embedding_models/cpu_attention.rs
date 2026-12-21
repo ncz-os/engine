@@ -67,7 +67,9 @@ fn data<'a>(storage: &'a Storage, layout: &Layout) -> Result<&'a [f32]> {
     let Storage::Cpu(cpu) = storage else {
         hanzo_ml::bail!("expected CPU attention inputs")
     };
-    let (start, end) = layout.contiguous_offsets().expect("contiguous Q/K/V");
+    let Some((start, end)) = layout.contiguous_offsets() else {
+        hanzo_ml::bail!("expected contiguous Q, K and V")
+    };
     Ok(&cpu.as_slice::<f32>()?[start..end])
 }
 
