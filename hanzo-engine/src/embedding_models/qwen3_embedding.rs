@@ -441,6 +441,8 @@ impl Model {
         let (bs, _seqlen) = input_ids.dims2()?;
         let seqlen_offsets = vec![0; bs];
 
+        // Only when every mapped device is CPU. `DeviceMappedMask` hands
+        // `CausalFlash` to each layer unchanged.
         let attention_mask = if input_ids.device().is_cpu()
             && xs.dtype() != hanzo_ml::DType::F64
             && self.sliding_window.is_none()

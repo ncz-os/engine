@@ -131,6 +131,8 @@ pub(super) fn forward(
                 .for_each_init(Vec::new, |scores, (tile, dst)| {
                     let first = tile * QUERY_ROWS;
                     let rows = dst.len() / dim;
+                    // A causal tile needs keys up to its last query row; each row then
+                    // normalizes only its own visible prefix.
                     let keys = if causal { first + rows } else { len };
                     let offset = head * stride + first * dim;
                     let q = &q[offset..offset + dst.len()];

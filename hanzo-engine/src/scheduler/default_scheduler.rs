@@ -175,6 +175,8 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
             // Know min_seqs.len < running.len() <= max
             highest_priority_seqs
         };
+        // `running` holds a single length bucket here, so trimming it cannot mix
+        // lengths; the rest wait for the next pass.
         if let Some(limit) = self.padded_batch_limit {
             if running.len() > limit {
                 for seq in running.drain(limit..) {
