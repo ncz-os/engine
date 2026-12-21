@@ -1210,4 +1210,139 @@ mod tests {
             PositionIdMode::Roberta { padding_idx: 0 }
         );
     }
+    /// Reads a little-endian float32 `.npy` matrix (C order) as rows.
+    fn read_npy_f32_rows(path: &std::path::Path) -> Vec<Vec<f32>> {
+        let bytes = std::fs::read(path).expect("read reference .npy");
+        assert_eq!(&bytes[..6], b"\x93NUMPY", "not an .npy file");
+        let (prefix, header_len) = if bytes[6] == 1 {
+            (10, u16::from_le_bytes([bytes[8], bytes[9]]) as usize + 10)
+        } else {
+            let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            (12, len as usize + 12)
+        };
+        let header = std::str::from_utf8(&bytes[prefix..header_len]).unwrap();
+        assert!(
+            header.contains("<f4") && header.contains("False"),
+            "need C-order <f4: {header}"
+        );
+        let shape = header.split("shape").nth(1).unwrap();
+        let dims: Vec<usize> = shape
+            .split(['(', ')'])
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .filter_map(|d| d.trim().parse().ok())
+            .collect();
+        let values: Vec<f32> = bytes[header_len..]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(values.len(), dims[0] * dims[1]);
+        values.chunks(dims[1]).map(|r| r.to_vec()).collect()
+    }
+
+    fn cls_unit(hidden: &Tensor, row: usize) -> Result<Vec<f32>> {
+        let cls = hidden
+            .get(row)?
+            .get(0)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        let norm = cls.iter().map(|x| x * x).sum::<f32>().sqrt();
+        Ok(cls.iter().map(|x| x / norm).collect())
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb)
+    }
+
+    // Real-weight parity for BAAI/bge-m3 against FP32 sentence-transformers reference
+    // vectors (CLS pooling, normalized). Uses the reference token ids so a tokenizer
+    // difference cannot hide a model error. Each sentence runs alone and inside one
+    // right-padded batch; both must match the reference. Run with:
+    //   XLMR_MODEL_DIR=/path/to/bge-m3 (config.json + FP32 model.safetensors)
+    //   XLMR_REFERENCE_DIR=/path/to/conformance (bge-m3.jsonl + bge-m3.npy)
+    //     cargo test -p hanzo-engine xlmr_bge_m3_real_weights -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires BAAI/bge-m3 weights and reference vectors; set XLMR_MODEL_DIR and XLMR_REFERENCE_DIR"]
+    fn xlmr_bge_m3_real_weights() -> Result<()> {
+        let dir = std::env::var("XLMR_MODEL_DIR").expect("set XLMR_MODEL_DIR");
+        let refs = std::env::var("XLMR_REFERENCE_DIR").expect("set XLMR_REFERENCE_DIR");
+        let dir = std::path::Path::new(&dir);
+        let refs = std::path::Path::new(&refs);
+        let device = Device::Cpu;
+
+        let config =
+            std::fs::read_to_string(dir.join("config.json")).map_err(hanzo_ml::Error::wrap)?;
+        let cfg = BertConfig::from_json(&config)?;
+        assert_eq!(
+            cfg.position_id_mode(),
+            PositionIdMode::Roberta { padding_idx: 1 }
+        );
+
+        let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
+            vec![dir.join("model.safetensors")],
+            Vec::new(),
+            Some(DType::F32),
+            &device,
+            vec![None],
+            true,
+            None,
+            |_| true,
+            Arc::new(|_| crate::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+        )?;
+        let metadata = loading_metadata(&device, cfg.num_hidden_layers)?;
+        let model =
+            BertEmbeddingModel::new(&cfg, vb, false, metadata, AttentionImplementation::Eager)?;
+
+        let rows: Vec<Vec<u32>> = std::fs::read_to_string(refs.join("bge-m3.jsonl"))
+            .map_err(hanzo_ml::Error::wrap)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            // The reference vectors cover the corpus sentences; the truncation
+            // probes (truncated: true) carry token ids only.
+            .filter(|v| v["truncated"] != serde_json::Value::Bool(true))
+            .map(|v| {
+                v["token_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.as_u64().unwrap() as u32)
+                    .collect()
+            })
+            .collect();
+        let expected = read_npy_f32_rows(&refs.join("bge-m3.npy"));
+        assert_eq!(rows.len(), expected.len());
+
+        let mut min_single = f64::MAX;
+        for (ids, want) in rows.iter().zip(&expected) {
+            let input = Tensor::from_vec(ids.clone(), (1, ids.len()), &device)?;
+            let hidden = model.forward(&input, &FlashParams::empty(true))?;
+            min_single = min_single.min(cosine(&cls_unit(&hidden, 0)?, want));
+        }
+
+        let max_len = rows.iter().map(Vec::len).max().unwrap();
+        let mut padded = Vec::with_capacity(rows.len() * max_len);
+        for ids in &rows {
+            padded.extend_from_slice(ids);
+            padded.extend(std::iter::repeat_n(1u32, max_len - ids.len()));
+        }
+        let batch = Tensor::from_vec(padded, (rows.len(), max_len), &device)?;
+        let hidden = model.forward(&batch, &FlashParams::empty(true))?;
+        let mut min_batch = f64::MAX;
+        for (i, want) in expected.iter().enumerate() {
+            min_batch = min_batch.min(cosine(&cls_unit(&hidden, i)?, want));
+        }
+
+        println!(
+            "bge-m3: {} sentences, min cosine single {min_single:.6}, padded batch {min_batch:.6}",
+            rows.len()
+        );
+        assert!(min_single >= 0.9999, "single-sentence cosine {min_single}");
+        assert!(min_batch >= 0.9999, "padded-batch cosine {min_batch}");
+        Ok(())
+    }
 }
