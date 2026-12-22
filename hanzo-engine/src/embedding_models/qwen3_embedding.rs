@@ -12,8 +12,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     amoe::{AnyMoeBaseModelMixin, MlpLayer},
-    attention::{AttentionMask, SdpaParams},
+    attention::{sparse_plan, AttentionMask, LsaConfig, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
+    kv_cache::UnlimitedQsaConfig,
     layers::{embedding, Activation, CausalMasker, Mlp, RmsNorm, RotaryEmbedding, Sdpa},
     layers_masker::NotACache,
     paged_attention::{AttentionImplementation, ModelConfigMetadata},
@@ -443,26 +444,12 @@ impl Model {
         let (bs, _seqlen) = input_ids.dims2()?;
         let seqlen_offsets = vec![0; bs];
 
-        // Only when every mapped device is CPU. `DeviceMappedMask` hands
-        // `CausalFlash` to each layer unchanged.
-        let attention_mask = if input_ids.device().is_cpu()
-            && xs.dtype() != hanzo_ml::DType::F64
-            && self.sliding_window.is_none()
-            && !xs.track_op()
-            && self.mapper.get_unique_devices().iter().all(Device::is_cpu)
-        {
-            AttentionMask::CausalFlash
-        } else {
-            CausalMasker.make_causal_mask(
-                input_ids,
-                &NotACache,
-                xs.dtype(),
-                &CausalMaskConfig {
-                    sliding_window: self.sliding_window,
-                    ..Default::default()
-                },
-            )?
-        };
+        let attention_mask = self.attention_mask(
+            input_ids,
+            &xs,
+            LsaConfig::global().as_deref(),
+            UnlimitedQsaConfig::global().as_deref(),
+        )?;
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
 
         for (i, layer) in self.layers.iter().enumerate() {
@@ -476,6 +463,39 @@ impl Model {
         }
         let xs = xs.to_device(&self.device)?;
         xs.apply(&self.norm)
+    }
+
+    fn attention_mask(
+        &self,
+        input_ids: &Tensor,
+        xs: &Tensor,
+        lsa: Option<&LsaConfig>,
+        unlimited_qsa: Option<&UnlimitedQsaConfig>,
+    ) -> Result<AttentionMask> {
+        let (batch, seq_len) = input_ids.dims2()?;
+        // Sparse attention dispatches inside `run_attention`, which the CPU tiles would skip.
+        let sparse =
+            batch == 1 && sparse_plan(seq_len, self.sliding_window, lsa, unlimited_qsa).is_some();
+        // Only when every mapped device is CPU. `DeviceMappedMask` hands
+        // `CausalFlash` to each layer unchanged.
+        if !sparse
+            && input_ids.device().is_cpu()
+            && xs.dtype() != hanzo_ml::DType::F64
+            && self.sliding_window.is_none()
+            && !xs.track_op()
+            && self.mapper.get_unique_devices().iter().all(Device::is_cpu)
+        {
+            return Ok(AttentionMask::CausalFlash);
+        }
+        CausalMasker.make_causal_mask(
+            input_ids,
+            &NotACache,
+            xs.dtype(),
+            &CausalMaskConfig {
+                sliding_window: self.sliding_window,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -562,3 +582,108 @@ impl EmbeddingModel for Model {
 }
 
 impl AnyMoeBaseModelMixin for Model {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DeviceMapSetting;
+    use hanzo_ml::{safetensors, DType};
+    use indicatif::MultiProgress;
+
+    fn toy_model(cfg: &Config) -> anyhow::Result<Model> {
+        let (h, i, d) = (cfg.hidden_size, cfg.intermediate_size, cfg.head_dim());
+        let mut shapes = vec![
+            ("embed_tokens.weight".to_string(), vec![cfg.vocab_size, h]),
+            ("norm.weight".to_string(), vec![h]),
+        ];
+        for (name, shape) in [
+            ("self_attn.q_proj", vec![h, h]),
+            ("self_attn.k_proj", vec![h, h]),
+            ("self_attn.v_proj", vec![h, h]),
+            ("self_attn.o_proj", vec![h, h]),
+            ("self_attn.q_norm", vec![d]),
+            ("self_attn.k_norm", vec![d]),
+            ("mlp.gate_proj", vec![i, h]),
+            ("mlp.up_proj", vec![i, h]),
+            ("mlp.down_proj", vec![h, i]),
+            ("input_layernorm", vec![h]),
+            ("post_attention_layernorm", vec![h]),
+        ] {
+            shapes.push((format!("layers.0.{name}.weight"), shape));
+        }
+        let tensors = shapes
+            .into_iter()
+            .map(|(name, shape)| Ok((name, Tensor::zeros(shape, DType::F32, &Device::Cpu)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.safetensors");
+        safetensors::save(&tensors, &path)?;
+        let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
+            vec![path],
+            Vec::new(),
+            Some(DType::F32),
+            &Device::Cpu,
+            vec![None],
+            true,
+            None,
+            |_| true,
+            Arc::new(|_| crate::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+        )?;
+        let mapper = DeviceMapSetting::dummy().into_mapper(
+            cfg.num_hidden_layers,
+            &Device::Cpu,
+            None,
+            std::slice::from_ref(&Device::Cpu),
+        )?;
+        let metadata = NormalLoadingMetadata {
+            weights: Vec::new(),
+            mapper,
+            loading_isq: false,
+            real_device: Device::Cpu,
+            multi_progress: Arc::new(MultiProgress::new()),
+            matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
+        };
+        Ok(Model::new(
+            cfg,
+            vb,
+            false,
+            metadata,
+            AttentionImplementation::Eager,
+        )?)
+    }
+
+    #[test]
+    fn sparse_eligible_prompts_keep_the_dispatching_mask() -> anyhow::Result<()> {
+        let cfg = Config {
+            vocab_size: 8,
+            hidden_size: 8,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 2,
+            max_position_embeddings: 16,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            ..Config::default()
+        };
+        let model = toy_model(&cfg)?;
+        let lsa = LsaConfig::default()
+            .with_min_seq_len(4)
+            .with_window_size(2)
+            .with_sink_size(1)
+            .with_budget(1, 1);
+        let flash = |batch: usize, len: usize, lsa: Option<&LsaConfig>| -> Result<bool> {
+            let ids = Tensor::zeros((batch, len), DType::U32, &Device::Cpu)?;
+            let xs = model.embed_tokens.forward(&ids)?;
+            let mask = model.attention_mask(&ids, &xs, lsa, None)?;
+            Ok(matches!(mask, AttentionMask::CausalFlash))
+        };
+        assert!(flash(1, 8, None)?);
+        assert!(!flash(1, 8, Some(&lsa))?);
+        assert!(flash(1, 4, Some(&lsa))?);
+        // Sparse attention never serves a padded batch.
+        assert!(flash(2, 8, Some(&lsa))?);
+        Ok(())
+    }
+}
