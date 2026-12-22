@@ -3385,6 +3385,7 @@ dependencies = [
  "interprocess",
  "itertools 0.14.0",
  "libc",
+ "libloading 0.8.9",
  "llguidance",
  "lrtable",
  "memmap2",
