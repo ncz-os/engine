@@ -177,7 +177,10 @@ impl Tokenizer {
         let post_processor = PostProcessor::from_value(obj.get("post_processor"))?;
         let added_vocab = AddedVocabulary::from_value(obj.get("added_tokens"), &normalizer)?;
 
-        let fast_byte_level = pre_tokenizer.is_pure_byte_level_no_prefix();
+        // The byte-level walker neither rewrites text nor keeps source offsets, so a
+        // pipeline with Metaspace always takes the general path.
+        let fast_byte_level =
+            pre_tokenizer.is_pure_byte_level_no_prefix() && !pre_tokenizer.has_metaspace();
         let supports_checkpoints = fast_byte_level
             && normalizer.is_boundary_safe_for_newline()
             && pre_tokenizer.is_boundary_safe_for_newline()
@@ -467,6 +470,10 @@ impl Tokenizer {
     ) -> Result<(), TokenizerError> {
         if raw_slice.is_empty() {
             return Ok(());
+        }
+        // Newline checkpoints exist only for byte-level pipelines.
+        if !self.inner.fast_byte_level {
+            return self.encode_raw_slice(raw_slice, out);
         }
 
         let is_exact_bytes = self.inner.normalizer.is_noop() || raw_slice.is_ascii();

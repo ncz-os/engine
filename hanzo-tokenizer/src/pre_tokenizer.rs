@@ -389,6 +389,14 @@ impl PreTokenizer {
         }
     }
 
+    pub(crate) fn has_metaspace(&self) -> bool {
+        match self {
+            Self::Metaspace { .. } => true,
+            Self::Sequence(items) => items.iter().any(Self::has_metaspace),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_pure_byte_level_no_prefix(&self) -> bool {
         match self {
             Self::ByteLevel {
