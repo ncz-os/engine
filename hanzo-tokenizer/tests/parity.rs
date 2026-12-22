@@ -1489,3 +1489,32 @@ fn test_first_prepend_parity_and_split_metaspace_no_underflow() {
         }
     }
 }
+
+#[test]
+fn prompt_cache_matches_encode_without_byte_level() {
+    // Unigram with Metaspace is not a ByteLevel pipeline, so a cache miss has
+    // no newline checkpoints to record but must still return every token.
+    let cfg = json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always"},
+        "post_processor": null,
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "vocab": [["<unk>", 0.0], ["\u{2581}hello", -1.0], ["\u{2581}world", -1.0]]
+        }
+    });
+    let tz = Tokenizer::from_bytes(cfg.to_string().as_bytes()).unwrap();
+    let mut cache = hanzo_tokenizer::PromptTokenCache::new(4);
+    for text in ["hello world", "hello\nworld\n"] {
+        let want = tz.encode(text).unwrap();
+        assert!(!want.is_empty());
+        assert_eq!(
+            tz.encode_with_cache(text, false, &mut cache).unwrap(),
+            want,
+            "{text:?}"
+        );
+    }
+}
