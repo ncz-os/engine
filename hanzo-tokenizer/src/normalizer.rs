@@ -326,9 +326,7 @@ mod tests {
         }
     }
 
-    /// Token ids must match the reference for a real checkpoint: set
-    /// `HANZO_TOKENIZER_JSON` and `HANZO_TOKENIZER_REF` (JSON lines with
-    /// `text` and `token_ids`).
+    /// Needs `HANZO_TOKENIZER_JSON` and `HANZO_TOKENIZER_REF` (JSON lines of `text`, `token_ids`).
     #[test]
     #[ignore]
     fn token_ids_match_reference() {

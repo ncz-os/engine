@@ -1,10 +1,7 @@
 // Copyright 2026 Hanzo AI, Inc.
 // SPDX-License-Identifier: MIT
 
-//! Unigram (SentencePiece-style) model: vocab of `[token, score]` pairs with
-//! `unk_id` and optional byte_fallback. Encodes each pre-tokenized piece with a
-//! byte-level trie plus dynamic programming over best-path scores, matching the
-//! Hugging Face `tokenizers` crate.
+//! Unigram (SentencePiece) model: trie plus best-path search, matching the `tokenizers` crate.
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -33,19 +30,10 @@ enum VocabEntry {
     Pair((String, f64)),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Trie {
     children: FxHashMap<u8, Trie>,
     id: Option<u32>,
-}
-
-impl Default for Trie {
-    fn default() -> Self {
-        Self {
-            children: FxHashMap::default(),
-            id: None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -165,11 +153,7 @@ impl UnigramModel {
         Ok(())
     }
 
-    /// Encode a raw pre-tokenized UTF-8 slice as a ByteLevel piece: each raw
-    /// byte is mapped through the GPT-2 byte alphabet and the mapped piece is
-    /// then tokenized, mirroring the BPE implementation and the reference
-    /// ByteLevel pre-tokenizer. The alphabet is a total bijection over bytes,
-    /// so every input character has a byte-level form and no piece is rejected.
+    /// Maps each byte through the GPT-2 byte alphabet, so no input character is rejected.
     pub(crate) fn encode_byte_level_piece(
         &self,
         piece: &str,
@@ -184,16 +168,10 @@ impl UnigramModel {
         Ok(())
     }
 
-    /// Viterbi best path over vocabulary tokens, allowing one unk per UTF-8
-    /// character when no vocab token of exactly that character length starts at
-    /// that character (fused unknowns). Mirrors the reference best-path DP:
-    /// candidates accumulate scores and only replace an existing node on a
-    /// strict improvement, with the char-length check deciding whether the
-    /// unknown candidate is eligible at all.
+    /// Best-score path; unk only where no token of that character length starts, as in the reference.
     fn viterbi(&self, bytes: &[u8]) -> Result<Vec<u32>, TokenizerError> {
         let n = bytes.len();
         // `best[i] = (score, id, start)` for the best path ending at byte `i`.
-        // `start` is recorded so backtracking can report piece lengths.
         let mut best: Vec<(f64, u32, usize)> = vec![(f64::NEG_INFINITY, 0, 0); n + 1];
         best[0] = (0.0, 0, 0);
         let mut start = 0usize;
@@ -201,9 +179,7 @@ impl UnigramModel {
             let base_score = best[start].0;
             let mblen = utf8_char_len(&bytes[start..]);
             let mut has_single_node = false;
-            // Walk the trie once, collecting every vocab token that begins at
-            // `start`. Total work per sentence is linear in the input, not in
-            // the vocabulary.
+            // One trie walk per start position yields every token beginning there.
             let mut node: &Trie = &self.trie;
             let mut end = start + 1;
             while end <= n {
@@ -259,8 +235,7 @@ impl UnigramModel {
         ids.reverse();
         lengths.reverse();
 
-        // Consecutive unknowns fuse into one piece, matching the reference
-        // model's `fuse_unk` default.
+        // Consecutive unknowns fuse, matching the reference `fuse_unk` default.
         if let Some(unk) = self.unk_id {
             let mut fused_ids: Vec<u32> = Vec::with_capacity(ids.len());
             let mut fused_lengths: Vec<usize> = Vec::with_capacity(ids.len());
@@ -279,12 +254,7 @@ impl UnigramModel {
         self.apply_byte_fallback(&ids, &lengths, bytes)
     }
 
-    /// The reference model breaks every piece that is not a vocabulary token
-    /// into its `<0xNN>` byte tokens *after* the best path has been chosen: the
-    /// piece is re-emitted byte by byte, and only when one of those byte
-    /// tokens is missing does the whole piece collapse onto `unk_id`. A byte
-    /// with no `<0xNN>` entry is therefore never an error by itself, and an
-    /// unknown multi-byte character comes out as its individual byte tokens.
+    /// Byte fallback applies after the best path; a missing `<0xNN>` token makes the piece unk.
     fn apply_byte_fallback(
         &self,
         ids: &[u32],
@@ -300,7 +270,9 @@ impl UnigramModel {
             let start = offset;
             let end = offset + len;
             offset = end;
-            if Some(id) != self.unk_id {
+            // A literal match of the unk spelling is in vocabulary, so it is not split.
+            if Some(id) != self.unk_id || self.vocab[id as usize].0.as_bytes() == &bytes[start..end]
+            {
                 out.push(id);
                 continue;
             }
