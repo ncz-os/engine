@@ -474,41 +474,41 @@ impl PreTokenizer {
             return Vec::new();
         }
         let mut pieces: Vec<(Cow<'_, str>, usize, usize)> =
-            vec![(Cow::Borrowed(input), input.len(), input.len())];
+            vec![(Cow::Borrowed(input), input.len())];
         self.apply_general(&mut pieces);
         pieces
             .into_iter()
-            .filter(|(s, _, _)| !s.is_empty())
-            .map(|(s, end, _)| (s.into_owned(), end))
+            .filter(|(s, _)| !s.is_empty())
+            .map(|(s, end)| (s.into_owned(), end))
             .collect()
     }
 
-    fn apply_general<'a>(&self, pieces: &mut Vec<(Cow<'a, str>, usize, usize)>) {
+    fn apply_general<'a>(&self, pieces: &mut Vec<(Cow<'a, str>, usize)>) {
         match self {
             Self::None => {}
             Self::Digits { individual } => {
                 let mut next = Vec::with_capacity(pieces.len());
-                for (piece, base_end, src_len) in pieces.drain(..) {
+                for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
                     split_digits(&piece, *individual, |sub, end| {
-                        next.push((Cow::Owned(sub.to_owned()), base_start + end, src_len));
+                        next.push((Cow::Owned(sub.to_owned()), base_start + end));
                     });
                 }
                 *pieces = next;
             }
             Self::SplitFast(kind) => {
                 let mut next = Vec::with_capacity(pieces.len());
-                for (piece, base_end, src_len) in pieces.drain(..) {
+                for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
                     match piece {
                         Cow::Borrowed(s) => {
                             scan_fast(*kind, s, |sub, end| {
-                                next.push((Cow::Borrowed(sub), base_start + end, src_len));
+                                next.push((Cow::Borrowed(sub), base_start + end));
                             });
                         }
                         Cow::Owned(s) => {
                             scan_fast(*kind, &s, |sub, end| {
-                                next.push((Cow::Owned(sub.to_owned()), base_start + end, src_len));
+                                next.push((Cow::Owned(sub.to_owned()), base_start + end));
                             });
                         }
                     }
@@ -517,17 +517,17 @@ impl PreTokenizer {
             }
             Self::SplitGeneric(gen) => {
                 let mut next = Vec::with_capacity(pieces.len());
-                for (piece, base_end, src_len) in pieces.drain(..) {
+                for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
                     match piece {
                         Cow::Borrowed(s) => {
                             gen.split(s, |sub, end| {
-                                next.push((Cow::Borrowed(sub), base_start + end, src_len));
+                                next.push((Cow::Borrowed(sub), base_start + end));
                             });
                         }
                         Cow::Owned(s) => {
                             gen.split(&s, |sub, end| {
-                                next.push((Cow::Owned(sub.to_owned()), base_start + end, src_len));
+                                next.push((Cow::Owned(sub.to_owned()), base_start + end));
                             });
                         }
                     }
@@ -539,7 +539,7 @@ impl PreTokenizer {
                 use_regex,
             } => {
                 let mut next = Vec::with_capacity(pieces.len());
-                for (piece, base_end, src_len) in pieces.drain(..) {
+                for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
                     let prefixed: Cow<'_, str> =
                         if *add_prefix_space && !piece.is_empty() && !piece.starts_with(' ') {
@@ -558,26 +558,22 @@ impl PreTokenizer {
                             } else {
                                 (base_start + end).min(base_end)
                             };
-                            next.push((Cow::Owned(mapped), orig_end, src_len));
+                            next.push((Cow::Owned(mapped), orig_end));
                         });
                     } else {
                         let mapped = crate::bpe::encode_byte_level_string(prefixed.as_bytes());
-                        next.push((Cow::Owned(mapped), base_end, src_len));
+                        next.push((Cow::Owned(mapped), base_end));
                     }
                 }
                 *pieces = next;
             }
             Self::Metaspace { .. } => {
                 let mut next = Vec::with_capacity(pieces.len());
-                for (piece, base_end, src_len) in pieces.drain(..) {
+                for (piece, base_end) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
-                    // src_len tracks how many original input bytes the piece
-                    // covers. Keep it unchanged across Metaspace rewriting so
-                    // downstream steps never see a zeroed span.
-                    let piece_src_len = src_len.min(base_end.max(piece.len()));
                     for part in metaspace_pieces(self, &piece, base_start) {
                         let end = part.end.min(base_end);
-                        next.push((Cow::Owned(part.text), end, piece_src_len));
+                        next.push((Cow::Owned(part.text), end));
                     }
                 }
                 *pieces = next;
@@ -2021,37 +2017,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_sequence_piece_src_len_invariant() {
-        // Every sub-piece src_len must equal the number of original-input bytes
-        // it covers, clamped to the piece's source span.
-        let pt = PreTokenizer::Sequence(vec![
-            PreTokenizer::SplitGeneric(GenericSplit {
-                pattern: GenericPattern::Literal(" ".to_string()),
-                behavior: SplitBehavior::Removed,
-                invert: false,
-            }),
-            PreTokenizer::Metaspace {
-                replacement: '▁',
-                prepend_scheme: MetaspacePrependScheme::First,
-                split: true,
-            },
-        ]);
-        let mut pieces: Vec<(Cow<'_, str>, usize, usize)> =
-            vec![(Cow::Borrowed("hello world"), 11, 11)];
-        pt.apply_general(&mut pieces);
-        for (text, end, src_len) in &pieces {
-            assert!(
-                *src_len <= *end,
-                "src_len {src_len} exceeds offset {end} for {text:?}"
-            );
-            assert!(
-                *src_len > 0,
-                "src_len zeroed for {text:?} (src_len={src_len}, end={end})"
-            );
-        }
-    }
     use serde_json::json;
 
     #[test]
