@@ -503,6 +503,8 @@ mod tests {
     const LOOSE_TOL: f32 = 1e-4;
     const TIGHT_TOL: f32 = 1e-5;
     const REPEAT_TOL: f32 = 1e-6;
+    const CHECKPOINT_SEED: u64 = 0x2026_1218;
+    const WEIGHT_INIT_RANGE: std::ops::Range<f32> = -0.08..0.08;
 
     fn loading_metadata(device: &Device, num_layers: usize) -> Result<NormalLoadingMetadata> {
         let mapper = DeviceMapSetting::dummy().into_mapper(
@@ -549,10 +551,12 @@ mod tests {
         cfg: &NomicBertConfig,
         dir: &std::path::Path,
     ) -> Result<std::path::PathBuf> {
-        let mut rng = StdRng::seed_from_u64(0x2026_1218);
+        let mut rng = StdRng::seed_from_u64(CHECKPOINT_SEED);
         let mut t = |shape: &[usize]| -> Result<Tensor> {
             let n: usize = shape.iter().product();
-            let data: Vec<f32> = (0..n).map(|_| rng.random_range(-0.08f32..0.08)).collect();
+            let data: Vec<f32> = (0..n)
+                .map(|_| rng.random_range(WEIGHT_INIT_RANGE))
+                .collect();
             Tensor::from_vec(data, shape, &Device::Cpu)
         };
         let one = |n: usize| Tensor::ones((n,), DType::F32, &Device::Cpu);
@@ -809,6 +813,16 @@ mod tests {
                 "partial rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nomic_bert_rejects_uqff_export() -> Result<()> {
+        let cfg = toy_config();
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_checkpoint(&cfg, dir.path())?;
+        let mut model = load_toy(&path, &cfg, &Device::Cpu)?;
+        assert!(crate::pipeline::ensure_uqff_exportable(&mut model).is_err());
         Ok(())
     }
 

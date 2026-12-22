@@ -8,6 +8,7 @@ pub(crate) mod cuda_graph;
 mod diffusion;
 mod diffusion_lm;
 mod embedding;
+pub(crate) use embedding::ensure_uqff_exportable;
 mod ggml;
 mod gguf;
 pub(crate) mod hf;
