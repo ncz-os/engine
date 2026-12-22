@@ -77,7 +77,7 @@ Future targets: Intel OpenVINO, AMD XDNA, Qualcomm Hexagon, Apple ANE.
 
 ## Numerics Fingerprint Rule
 
-Vectors from different numerics classes must never be mixed. The manifest `numerics` field records the class (for example `cix-zhouyi-v3-w8a8`); `/v1/embeddings` responses include it alongside `model`. CIX w8a8 is about 0.992 cosine against FP32; FP32/FP16 paths are 0.9999+.
+Vectors from different numerics classes must never be mixed. The manifest `numerics` field records the class (for example `cix-zhouyi-v3-w8a8`); The server does not serve NPU models yet; when it does, it must report this class and refuse to mix classes in one response. CIX w8a8 is about 0.992 cosine against FP32; FP32/FP16 paths are 0.9999+.
 
 ## Hardware Tests
 

@@ -457,13 +457,26 @@ impl NpuEmbeddingModel {
         Ok(out)
     }
 
+    /// A vector of a cut-off input looks valid, so over-long text is an error here.
+    fn reject_truncated(&self, encoded: &NpuEncodedBatch) -> Result<()> {
+        if encoded.truncated {
+            anyhow::bail!(
+                "input is longer than the model's {} tokens",
+                self.manifest.max_seq_len
+            );
+        }
+        Ok(())
+    }
+
     pub fn embed_sentence(&self, sentence: &str) -> Result<Vec<f32>> {
         let encoded = self.encode(&[sentence], self.manifest.max_seq_len)?;
+        self.reject_truncated(&encoded)?;
         self.embed_encoded(&encoded)
     }
 
     pub fn embed_sentences(&self, sentences: &[&str]) -> Result<Vec<Vec<f32>>> {
         let encoded = self.encode(sentences, self.manifest.max_seq_len)?;
+        self.reject_truncated(&encoded)?;
         let flat = self.embed_encoded(&encoded)?;
         let need = sentences
             .len()

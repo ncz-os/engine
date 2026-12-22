@@ -90,6 +90,11 @@ fn validate_relative_file_name(file_name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Largest sequence length or hidden width a manifest may declare.
+const MAX_DIM: usize = 65_536;
+/// Largest compiled batch a manifest may declare.
+const MAX_BATCH: usize = 1_024;
+
 impl Manifest {
     pub fn parse(path: &Path) -> anyhow::Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -126,8 +131,15 @@ impl Manifest {
         if self.max_seq_len == 0 {
             anyhow::bail!("manifest `max_seq_len` must be > 0");
         }
+        if self.hidden_dim > MAX_DIM || self.max_seq_len > MAX_DIM {
+            anyhow::bail!("manifest `hidden_dim` and `max_seq_len` must be <= {MAX_DIM}");
+        }
         let mut max_bucket_seq = 0;
         for bucket in &self.graphs {
+            // Bounded so that a bad manifest is an error, not an oversized allocation.
+            if bucket.batch > MAX_BATCH || bucket.seq > MAX_DIM {
+                anyhow::bail!("bucket batch must be <= {MAX_BATCH} and seq <= {MAX_DIM}");
+            }
             if bucket.batch == 0 {
                 anyhow::bail!("bucket batch must be > 0");
             }

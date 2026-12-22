@@ -437,7 +437,9 @@ impl CixZhouyiExecutor {
         ];
         let tokens = checked_run_dims(usize::MAX, usize::MAX, bucket)?;
         for desc in &inputs {
-            if !matches!(desc.data_type, NOE_S32 | NOE_U32) || desc.size as usize != tokens * 4 {
+            if !matches!(desc.data_type, NOE_S32 | NOE_U32)
+                || Some(desc.size as usize) != tokens.checked_mul(4)
+            {
                 anyhow::bail!(
                     "graph `{}` input does not match bucket {}x{}: type {:#x}, {} bytes",
                     path.display(),
@@ -506,7 +508,12 @@ impl CixZhouyiExecutor {
             )
         })?;
         // The vendor call takes no length and copies the descriptor's size.
-        if graph.bucket != *bucket || graph.inputs.iter().any(|d| d.size as usize != tokens * 4) {
+        if graph.bucket != *bucket
+            || graph
+                .inputs
+                .iter()
+                .any(|d| Some(d.size as usize) != tokens.checked_mul(4))
+        {
             anyhow::bail!(
                 "CIX graph `{}` does not match bucket {}x{}",
                 bucket.file_name,
@@ -610,8 +617,16 @@ impl GraphExecutor for CixZhouyiExecutor {
                 }
             }
         }
-        self.loaded = bundle.graphs.clone();
-        Ok(())
+        #[cfg(not(feature = "cix-npu"))]
+        {
+            let _ = bundle;
+            anyhow::bail!("cix-npu feature disabled")
+        }
+        #[cfg(feature = "cix-npu")]
+        {
+            self.loaded = bundle.graphs.clone();
+            Ok(())
+        }
     }
 
     fn set_model_dir(&mut self, dir: &std::path::Path) {
