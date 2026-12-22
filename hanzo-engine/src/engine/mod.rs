@@ -371,6 +371,13 @@ impl Engine {
 
         let max_num_seqs = config.max_seqs();
         let scheduler = config.into_scheduler();
+        if get_mut_arcmutex!(pipeline)
+            .get_processor()
+            .embedding_pad_token()
+            .is_some()
+        {
+            get_mut_arcmutex!(scheduler).enable_embedding_padding();
+        }
 
         // Configure prefix caching on the scheduler based on the global no_prefix_cache flag
         // This ensures PagedAttention prefix caching respects the same setting

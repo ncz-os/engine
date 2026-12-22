@@ -31,6 +31,10 @@ pub enum MessagesAction {
 /// Also includes method to retrieve the input processor for processing inputs for the
 /// model.
 pub trait Processor {
+    fn embedding_pad_token(&self) -> Option<u32> {
+        None
+    }
+
     /// Get the tokens and the untokenized prompt. `add_special_tokens` should usually be true.
     #[allow(clippy::too_many_arguments)]
     fn process(

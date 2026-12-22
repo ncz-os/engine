@@ -1,4 +1,5 @@
 pub(crate) mod bert;
+mod cpu_attention;
 pub(crate) mod embedding_gemma;
 pub(crate) mod embedding_gemma2;
 pub(crate) mod inputs_processor;

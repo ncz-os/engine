@@ -72,7 +72,13 @@ pub trait BucketingManager<Backer: FcfsBacker>: Send + Sync {
 // Bucket by that metric for images because if we are not a prompt, then this doesn't apply
 type BucketKey = (usize, bool, usize);
 
-struct FixedBucketingManager;
+const EMBEDDING_BUCKET_WIDTH: usize = 16;
+const MAX_PADDED_LENGTH: usize = 64;
+
+#[derive(Default)]
+struct FixedBucketingManager {
+    padded_batch_limit: Option<usize>,
+}
 
 impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
     /// Move the sequences into buckets, and run the ones with the shortest lengths.
@@ -88,7 +94,10 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
         let mut seq_buckets: HashMap<BucketKey, Vec<Sequence>> = HashMap::new();
         let mut seq_priorities: HashMap<BucketKey, f64> = HashMap::new();
         for seq in running {
-            let len = seq.len();
+            let mut len = seq.len();
+            if self.padded_batch_limit.is_some() && len <= MAX_PADDED_LENGTH && seq.is_prompt() {
+                len = len.next_multiple_of(EMBEDDING_BUCKET_WIDTH);
+            }
             match seq_buckets.get_mut(&(
                 len,
                 seq.images().is_some() && seq.is_prompt(),
@@ -128,7 +137,7 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
                 }
             }
         }
-        let running = if seq_buckets.len() <= 1 {
+        let mut running = if seq_buckets.len() <= 1 {
             // Full steam ahead or have everything
             seq_buckets
                 .into_values()
@@ -166,6 +175,15 @@ impl<Backer: FcfsBacker> BucketingManager<Backer> for FixedBucketingManager {
             // Know min_seqs.len < running.len() <= max
             highest_priority_seqs
         };
+        // `running` holds a single length bucket here, so trimming it cannot mix
+        // lengths; the rest wait for the next pass.
+        if let Some(limit) = self.padded_batch_limit {
+            if running.len() > limit {
+                for seq in running.drain(limit..) {
+                    waiting.add(seq);
+                }
+            }
+        }
         BucketedSeqs { running, waiting }
     }
 }
@@ -180,7 +198,7 @@ pub struct DefaultScheduler<Backer: FcfsBacker> {
 impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
     pub fn new(method: DefaultSchedulerMethod) -> Self {
         let bucketing_manager: Box<dyn BucketingManager<_>> = match method {
-            DefaultSchedulerMethod::Fixed(_) => Box::new(FixedBucketingManager),
+            DefaultSchedulerMethod::Fixed(_) => Box::new(FixedBucketingManager::default()),
         };
         Self {
             running: Vec::new(),
@@ -317,6 +335,13 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
 }
 
 impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
+    fn enable_embedding_padding(&mut self) {
+        let DefaultSchedulerMethod::Fixed(limit) = self.method;
+        self.bucketing_manager = Box::new(FixedBucketingManager {
+            padded_batch_limit: Some(limit.get()),
+        });
+    }
+
     fn schedule(&mut self, logger: &IntervalLogger) -> SchedulerOutput<'_> {
         SchedulerOutput::DefaultScheduler {
             output: self.schedule(logger),
@@ -414,6 +439,29 @@ mod tests {
             false,
             vec![],
         )
+    }
+
+    #[test]
+    fn padded_embedding_batches_are_opt_in_and_bounded() {
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(60), None);
+        for (padding, expected) in [(false, 1), (true, 2)] {
+            let mut sched = DefaultScheduler::<VecDeque<Sequence>>::new(
+                DefaultSchedulerMethod::Fixed(NonZeroUsize::new(2).unwrap()),
+            );
+            if padding {
+                sched.enable_embedding_padding();
+            }
+            for (i, len) in [3, 9, 15, 373].into_iter().enumerate() {
+                sched.add_seq(make_seq(i, len));
+            }
+            let batch = sched.schedule(&logger);
+            assert_eq!(batch.prompt.len(), expected);
+            assert!(batch
+                .prompt
+                .iter()
+                .all(|s| s.len() <= EMBEDDING_BUCKET_WIDTH));
+            assert_eq!(sched.waiting_len(), 4 - expected);
+        }
     }
 
     #[test]

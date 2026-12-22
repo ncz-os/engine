@@ -64,7 +64,7 @@ hanzo-engine run -m <model_id_or_path> -i "prompt"
 
 ## Modalities & specialized surfaces
 
-- **Embeddings (`/v1/embeddings`)**: exact-length bucketing (zero padding), Matryoshka `dimensions` truncation + re-normalization, refuses unreadable modalities with 422. Supports Qwen3-Embedding and EmbeddingGemma 2 (`embedding_models/embedding_gemma2.rs`; never F16).
+- **Embeddings (`/v1/embeddings`)**: exact-length bucketing (zero padding) by default; CPU BERT with a pad id and CPU Qwen3 may group short prompts in 16-token buckets up to 64 tokens when pooling runs first, and their attention is tiled (`embedding_models/cpu_attention.rs`). Matryoshka `dimensions` truncation + re-normalization, refuses unreadable modalities with 422. Supports Qwen3-Embedding and EmbeddingGemma 2 (`embedding_models/embedding_gemma2.rs`; never F16).
 - **Audio & Music**: ASR (`/v1/audio/transcriptions`), TTS (`/v1/audio/speech`), ACE-Step music (`/v1/audio/music`, `SpeechLoaderType::AceStep`).
 - **Video & Animation**: WAN (`/v1/videos`), MuseTalk lip-sync (`/v1/animate`, `--arch musetalk`).
 - **3D & World Models**: Pixal3D / TRELLIS (`/v1/3d`, `diffusion_models/pixal3d/`, sparse SLAT + FlexiCubes -> GLB), Oasis-500M (`diffusion_models/oasis/`), LLaDA dLLM (`models/llada.rs`), `hanzo-worlds` (`POST /v1/worlds/{world}/inference`, host-owned policy & admissibility behind `x-org-id`).

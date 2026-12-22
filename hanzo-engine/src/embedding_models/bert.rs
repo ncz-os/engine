@@ -8,6 +8,7 @@
 //! - thenlper/gte-small
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use super::cpu_attention::{self, Mask};
 use hanzo_ml::{DType, Device, Module, Result, Tensor};
 use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig, Linear};
 use serde::{Deserialize, Serialize};
@@ -250,6 +251,28 @@ impl BertSelfAttention {
         let query = self.transpose_for_scores(&query)?.contiguous()?;
         let key = self.transpose_for_scores(&key)?.contiguous()?;
         let value = self.transpose_for_scores(&value)?.contiguous()?;
+
+        if query.device().is_cpu()
+            && query.dtype() != DType::F64
+            && !query.track_op()
+            && !key.track_op()
+            && !value.track_op()
+        {
+            let context = cpu_attention::forward(
+                &query,
+                &key,
+                &value,
+                (self.attention_head_size as f32).sqrt().recip(),
+                Mask::Bidirectional(attention_mask),
+            )?;
+            let context = context.transpose(1, 2)?;
+            let (batch_size, seq_len, _, _) = context.dims4()?;
+            return context.reshape((
+                batch_size,
+                seq_len,
+                self.num_attention_heads * self.attention_head_size,
+            ));
+        }
 
         let attn_mask = match attention_mask {
             Some(mask) => AttentionMask::Custom(mask.clone()),
@@ -513,6 +536,10 @@ impl BertEmbeddingModel {
 }
 
 impl EmbeddingModel for BertEmbeddingModel {
+    fn batch_pad_token(&self) -> Option<u32> {
+        self.cfg.pad_token_id.and_then(|id| u32::try_from(id).ok())
+    }
+
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
         tracing::debug!(
             "BertEmbeddingModel forward - input_ids shape: {:?}",

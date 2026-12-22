@@ -11,12 +11,9 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::pipeline::ForwardInputsResult;
 use crate::{
-    embedding_models::inputs_processor::{make_prompt_chunk, ModelInputs},
-    engine::SearchEmbeddingModel,
-    get_mut_arcmutex,
-    pipeline::EmbeddingLoadContext,
-    AutoDeviceMapParams, DeviceMapSetting, EmbeddingLoaderBuilder, EmbeddingSpecificConfig,
-    ModelDType, Pipeline, TokenSource,
+    embedding_models::inputs_processor::EmbeddingProcessor, engine::SearchEmbeddingModel,
+    get_mut_arcmutex, pipeline::EmbeddingLoadContext, AutoDeviceMapParams, DeviceMapSetting,
+    EmbeddingLoaderBuilder, EmbeddingSpecificConfig, ModelDType, Pipeline, TokenSource,
 };
 
 use super::SearchResult;
@@ -32,7 +29,7 @@ pub struct SearchPipeline {
     model: Arc<TokioMutex<dyn Pipeline + Send + Sync>>,
     tokenizer: Arc<Tokenizer>,
     device: Device,
-    has_causal_attention: bool,
+    processor: EmbeddingProcessor,
     max_seq_len: usize,
 }
 
@@ -83,13 +80,17 @@ impl SearchPipeline {
             .clone();
         let device = guard.device();
         let max_seq_len = guard.get_metadata().max_seq_len;
+        let pad_token = guard.get_processor().embedding_pad_token();
         drop(guard);
 
         Ok(Self {
             model: pipeline,
             tokenizer,
             device,
-            has_causal_attention: false,
+            processor: EmbeddingProcessor {
+                has_causal_attention: false,
+                pad_token,
+            },
             max_seq_len,
         })
     }
@@ -112,25 +113,16 @@ impl SearchPipeline {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let mut outputs = vec![Vec::new(); prompts.len()];
-        // Batch all prompts together — make_prompt_chunk handles variable-length
-        // sequences via flash attention cumulative sequence lengths.
         for chunk_entries in encoded.chunks(EMBEDDING_BATCH) {
             let slices: Vec<&[u32]> = chunk_entries
                 .iter()
                 .map(|(_, ids)| ids.as_slice())
                 .collect();
-            let chunk = make_prompt_chunk(
-                0,
-                slices,
-                &self.device,
-                None,
-                self.has_causal_attention,
-                None,
-            )?;
-            let inputs = Box::new(ModelInputs {
-                input_ids: chunk.input,
-                flash_meta: chunk.flash_meta,
-            });
+            let inputs =
+                Box::new(
+                    self.processor
+                        .make_prompt_chunk(0, &slices, &self.device, None)?,
+                );
             let mut pipeline = get_mut_arcmutex!(self.model);
             let ForwardInputsResult::Embeddings { embeddings } =
                 pipeline.forward_inputs(inputs, false)?
