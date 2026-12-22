@@ -650,21 +650,17 @@ where
 /// of the caller's input that produced it.
 struct MetaspacePiece {
     text: String,
-    /// Byte offset in the caller's input where this piece begins.
-    start: usize,
     /// Byte offset just past the part of the caller's input this piece covers.
     end: usize,
 }
 
 /// Apply a Metaspace step to `slice`, returning the mapped pieces together with
-/// their original-input byte ranges.
+/// the input offset where each one ends.
 ///
 /// The mapping is tracked per character so that offsets stay in the caller's
 /// coordinate system: the replacement we prepend maps to no input bytes at all
 /// (it is zero-width), and each `' '` we rewrite maps onto the single input
-/// byte it replaced. A piece's `start` is therefore the input offset of its
-/// first character, except that a prepended replacement makes the piece start
-/// where its owner starts.
+/// byte it replaced.
 fn metaspace_pieces(
     pt: &PreTokenizer,
     slice: &str,
@@ -708,9 +704,8 @@ fn metaspace_pieces(
 
     if !*split {
         let text: String = mapped.iter().map(|(c, _, _)| *c).collect();
-        let start = mapped.first().map(|(_, s, _)| *s).unwrap_or(base_start);
         let end = mapped.last().map(|(_, _, e)| *e).unwrap_or(base_start);
-        return vec![MetaspacePiece { text, start, end }];
+        return vec![MetaspacePiece { text, end }];
     }
 
     // Split on `replacement` with `MergedWithNext` semantics, matching the
@@ -732,25 +727,22 @@ fn metaspace_pieces(
                 if k + 1 == run_len && idx < mapped.len() {
                     // The final delimiter merges with the text that follows.
                     let mut text = String::from(*replacement);
-                    let start = mapped[run_start + k].1;
                     let mut end = mapped[run_start + k].2;
                     while idx < mapped.len() && mapped[idx].0 != *replacement {
                         text.push(mapped[idx].0);
                         end = mapped[idx].2;
                         idx += 1;
                     }
-                    out.push(MetaspacePiece { text, start, end });
+                    out.push(MetaspacePiece { text, end });
                 } else {
                     out.push(MetaspacePiece {
                         text: replacement.to_string(),
-                        start: mapped[run_start + k].1,
                         end: mapped[run_start + k].2,
                     });
                 }
             }
         } else {
             // Plain text up to the next delimiter run.
-            let start = mapped[idx].1;
             let mut end = mapped[idx].2;
             let mut text = String::new();
             while idx < mapped.len() && mapped[idx].0 != *replacement {
@@ -758,7 +750,7 @@ fn metaspace_pieces(
                 end = mapped[idx].2;
                 idx += 1;
             }
-            out.push(MetaspacePiece { text, start, end });
+            out.push(MetaspacePiece { text, end });
         }
     }
     out
