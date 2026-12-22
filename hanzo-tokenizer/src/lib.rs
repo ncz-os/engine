@@ -10,6 +10,7 @@ pub mod normalizer;
 pub mod pre_tokenizer;
 pub mod prompt_cache;
 mod unicode_lut;
+pub mod unigram;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,6 +29,7 @@ use crate::bpe::BpeModel;
 use crate::normalizer::Normalizer;
 use crate::pre_tokenizer::PreTokenizer;
 pub use crate::prompt_cache::{PromptCacheStats, PromptTokenCache};
+use crate::unigram::UnigramModel;
 
 pub(crate) type EncodedWithCheckpoints = (Vec<u32>, Vec<(usize, usize)>);
 
@@ -71,13 +73,55 @@ pub struct Tokenizer {
     inner: Arc<TokenizerInner>,
 }
 
+/// Token model backends supported by [`Tokenizer`].
+#[derive(Debug, Clone)]
+pub(crate) enum Model {
+    Bpe(BpeModel),
+    Unigram(UnigramModel),
+}
+
+impl Model {
+    pub(crate) fn from_value(value: &Value) -> Result<Self, TokenizerError> {
+        match value.get("type").and_then(Value::as_str) {
+            Some("Bpe") => Ok(Self::Bpe(BpeModel::from_value(value)?)),
+            Some("Unigram") => Ok(Self::Unigram(UnigramModel::from_value(value)?)),
+            other => Err(TokenizerError::Unsupported(format!(
+                "unsupported model type: {}",
+                other.unwrap_or("null")
+            ))),
+        }
+    }
+
+    pub(crate) fn encode_piece(
+        &self,
+        piece: &str,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
+        match self {
+            Self::Bpe(m) => m.encode_piece(piece, out),
+            Self::Unigram(m) => m.encode_piece(piece, out),
+        }
+    }
+
+    pub(crate) fn encode_byte_level_piece(
+        &self,
+        piece: &str,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
+        match self {
+            Self::Bpe(m) => m.encode_byte_level_piece(piece, out),
+            Self::Unigram(m) => m.encode_byte_level_piece(piece, out),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TokenizerInner {
     id: u64,
     added_vocab: AddedVocabulary,
     normalizer: Normalizer,
     pre_tokenizer: PreTokenizer,
-    bpe: BpeModel,
+    model: Model,
     post_processor: PostProcessor,
     fast_byte_level: bool,
     supports_checkpoints: bool,
@@ -127,7 +171,7 @@ impl Tokenizer {
         let model_val = obj.get("model").ok_or_else(|| {
             TokenizerError::InvalidConfig("tokenizer.json missing `model` object".to_string())
         })?;
-        let bpe = BpeModel::from_value(model_val)?;
+        let model = Model::from_value(model_val)?;
         let post_processor = PostProcessor::from_value(obj.get("post_processor"))?;
         let added_vocab = AddedVocabulary::from_value(obj.get("added_tokens"), &normalizer)?;
 
@@ -144,7 +188,7 @@ impl Tokenizer {
                 added_vocab,
                 normalizer,
                 pre_tokenizer,
-                bpe,
+                model,
                 post_processor,
                 fast_byte_level,
                 supports_checkpoints,
@@ -337,7 +381,7 @@ impl Tokenizer {
                     return self.encode_byte_level_slices_parallel(&slices, out);
                 }
                 for piece in slices {
-                    self.inner.bpe.encode_byte_level_piece(piece, out)?;
+                    self.inner.model.encode_byte_level_piece(piece, out)?;
                 }
                 return Ok(());
             }
@@ -347,7 +391,7 @@ impl Tokenizer {
                 .pre_tokenizer
                 .split_for_byte_level(segment, |piece, _| {
                     if err.is_none() {
-                        if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                        if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                             err = Some(e);
                         }
                     }
@@ -365,7 +409,7 @@ impl Tokenizer {
                 .map(|chunk| {
                     let mut local = Vec::with_capacity(chunk.len() * 2);
                     for (piece, _) in chunk {
-                        self.inner.bpe.encode_piece(piece, &mut local)?;
+                        self.inner.model.encode_piece(piece, &mut local)?;
                     }
                     Ok(local)
                 })
@@ -377,7 +421,7 @@ impl Tokenizer {
         }
 
         for (piece, _) in pieces {
-            self.inner.bpe.encode_piece(&piece, out)?;
+            self.inner.model.encode_piece(&piece, out)?;
         }
         Ok(())
     }
@@ -392,7 +436,7 @@ impl Tokenizer {
             .map(|chunk| {
                 let mut local = Vec::with_capacity(chunk.len() * 2);
                 for piece in chunk {
-                    self.inner.bpe.encode_byte_level_piece(piece, &mut local)?;
+                    self.inner.model.encode_byte_level_piece(piece, &mut local)?;
                 }
                 Ok(local)
             })
@@ -440,7 +484,7 @@ impl Tokenizer {
                     if err.is_some() {
                         return;
                     }
-                    if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                    if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                         err = Some(e);
                         return;
                     }
@@ -489,7 +533,7 @@ impl Tokenizer {
                             if err.is_some() {
                                 return;
                             }
-                            if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                            if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                                 err = Some(e);
                                 return;
                             }
