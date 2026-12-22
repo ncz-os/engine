@@ -30,6 +30,10 @@ use crate::{
 };
 use hanzo_quant::{QuantMethod, ShardedVarBuilder};
 
+const HOST_WORD_TABLE_BYTES: usize = 256 << 20;
+#[cfg(feature = "cuda")]
+const MIN_FUSED_ROWS: usize = 64;
+
 // Default values for BERT config fields
 serde_default_fn!(usize, vocab_size_default, 30522);
 serde_default_fn!(usize, hidden_size_default, 768);
@@ -215,12 +219,21 @@ struct BertEmbeddings {
 
 impl BertEmbeddings {
     fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let word_embeddings = embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            vb.pp("word_embeddings"),
-            &None,
-        )?;
+        // Large vocabularies cost hundreds of MiB on discrete GPUs. Transfer only the gathered rows.
+        let word_vb = vb.pp("word_embeddings");
+        let word_vb = if vb.device().is_cuda()
+            && !crate::utils::normal::is_integrated_gpu(vb.device())
+            && cfg
+                .vocab_size
+                .saturating_mul(cfg.hidden_size)
+                .saturating_mul(vb.dtype().size_in_bytes())
+                >= HOST_WORD_TABLE_BYTES
+        {
+            word_vb.set_device(Device::Cpu)
+        } else {
+            word_vb
+        };
+        let word_embeddings = embedding(cfg.vocab_size, cfg.hidden_size, word_vb, &None)?;
         let position_embeddings = embedding(
             cfg.max_position_embeddings,
             cfg.hidden_size,
@@ -248,12 +261,17 @@ impl BertEmbeddings {
         })
     }
 
-    fn forward(&self, input_ids: &Tensor, token_type_ids: Option<&Tensor>) -> Result<Tensor> {
+    fn forward(
+        &self,
+        input_ids: &Tensor,
+        word_ids: &Tensor,
+        token_type_ids: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (batch_size, seq_len) = input_ids.dims2()?;
         let device = input_ids.device();
 
         // Word embeddings
-        let word_embeds = self.word_embeddings.forward(input_ids)?;
+        let word_embeds = self.word_embeddings.forward(word_ids)?.to_device(device)?;
 
         // Position embeddings: classic BERT uses (0, 1, 2, ..., seq_len-1);
         // RoBERTa/XLM-R counts non-padding tokens (see `roberta_position_ids`).
@@ -284,6 +302,16 @@ impl BertEmbeddings {
         // LayerNorm
         self.layer_norm.forward(&embeddings)
     }
+}
+
+fn project(layer: &Linear, x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dim(0)? * x.dim(1)? >= MIN_FUSED_ROWS {
+        if let Some(lt) = hanzo_quant::cublaslt::CUBLASLT_CONTROLLER.get_for_device(x.device()) {
+            return lt.cublaslt.linear(layer, x);
+        }
+    }
+    layer.forward(x)
 }
 
 /// BERT self-attention (using hanzo_nn::Linear instead of QuantMethod)
@@ -327,9 +355,9 @@ impl BertSelfAttention {
     fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
         tracing::debug!("BertSelfAttention input shape: {:?}", hidden_states.shape());
 
-        let query = self.query.forward(hidden_states)?;
-        let key = self.key.forward(hidden_states)?;
-        let value = self.value.forward(hidden_states)?;
+        let query = project(&self.query, hidden_states)?;
+        let key = project(&self.key, hidden_states)?;
+        let value = project(&self.value, hidden_states)?;
 
         tracing::debug!("After Q/K/V projection - query shape: {:?}", query.shape());
 
@@ -349,6 +377,9 @@ impl BertSelfAttention {
                 (self.attention_head_size as f32).sqrt().recip(),
                 Mask::Bidirectional(attention_mask),
             )?
+        } else if query.device().is_cuda() && query.dim(0)? == 1 {
+            // A single sequence has a fixed stride between heads. Crossing a batch boundary breaks it.
+            self.eager_attention(&query, &key, &value, attention_mask)?
         } else {
             self.eager_attention(
                 &query.contiguous()?,
@@ -382,7 +413,12 @@ impl BertSelfAttention {
         // Scaled dot-product attention
         // key shape: (batch, num_heads, seq_len, head_dim)
         // need to transpose last two dims to get (batch, num_heads, head_dim, seq_len)
-        let key_t = key.transpose(2, 3)?.contiguous()?;
+        let key_t = key.transpose(2, 3)?;
+        let key_t = if key.device().is_cuda() {
+            key_t
+        } else {
+            key_t.contiguous()?
+        };
         tracing::debug!("key_t shape: {:?}", key_t.shape());
 
         let attention_scores = query.matmul(&key_t)?;
@@ -395,7 +431,12 @@ impl BertSelfAttention {
             None => attention_scores,
         };
 
-        let attention_probs = hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?;
+        let attention_probs = if attention_scores.device().is_cuda() && !attention_scores.track_op()
+        {
+            hanzo_nn::ops::softmax_last_dim(&attention_scores)?
+        } else {
+            hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?
+        };
 
         attention_probs.matmul(value)
     }
@@ -420,7 +461,7 @@ impl BertSelfOutput {
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         let hidden_states = (hidden_states + input_tensor)?;
         self.layer_norm.forward(&hidden_states)
     }
@@ -464,7 +505,7 @@ impl BertIntermediate {
     }
 
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         self.activation.forward(&hidden_states)
     }
 }
@@ -488,7 +529,7 @@ impl BertOutput {
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
-        let hidden_states = self.dense.forward(hidden_states)?;
+        let hidden_states = project(&self.dense, hidden_states)?;
         let hidden_states = (hidden_states + input_tensor)?;
         self.layer_norm.forward(&hidden_states)
     }
@@ -616,6 +657,13 @@ impl BertEmbeddingModel {
     }
 }
 
+fn unpadded_on_host(ids: &Tensor, pad: Option<u32>) -> Result<bool> {
+    let Some(pad) = pad else { return Ok(true) };
+    Ok(ids.device().is_cpu()
+        && ids.dtype() == DType::U32
+        && !ids.flatten_all()?.to_vec1::<u32>()?.contains(&pad))
+}
+
 impl EmbeddingModel for BertEmbeddingModel {
     fn batch_pad_token(&self) -> Option<u32> {
         self.cfg
@@ -629,15 +677,23 @@ impl EmbeddingModel for BertEmbeddingModel {
             input_ids.shape()
         );
 
-        let hidden_states = self.embeddings.forward(input_ids, None)?;
+        let table = self.embeddings.word_embeddings.embeddings();
+        let word_ids = input_ids.to_device(table.device())?;
+        let hidden_states = self.embeddings.forward(input_ids, &word_ids, None)?;
         tracing::debug!(
             "BertEmbeddingModel forward - after embeddings shape: {:?}, dtype: {:?}",
             hidden_states.shape(),
             hidden_states.dtype()
         );
 
-        // Create attention mask and convert to match hidden_states dtype
-        let attention_mask = self.make_attention_mask(input_ids)?;
+        // The host lookup already has the ids. An all-zero bias would touch every score in every layer.
+        let attention_mask = if input_ids.device().is_cuda()
+            && unpadded_on_host(&word_ids, self.batch_pad_token())?
+        {
+            None
+        } else {
+            self.make_attention_mask(input_ids)?
+        };
         let attention_mask = match attention_mask {
             Some(mask) => Some(mask.to_dtype(hidden_states.dtype())?),
             None => None,
@@ -888,6 +944,17 @@ mod tests {
             roberta_position_ids(&as_i64, 1)?.to_vec2::<u32>()?,
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_padding_check_preserves_real_zero_and_internal_padding() -> Result<()> {
+        let ids = Tensor::new(&[[0u32, 2, 3], [0, 1, 3]], &Device::Cpu)?;
+        assert!(unpadded_on_host(&ids.narrow(0, 0, 1)?, Some(1))?);
+        assert!(!unpadded_on_host(&ids, Some(1))?);
+        assert!(!unpadded_on_host(&ids, Some(0))?);
+        assert!(unpadded_on_host(&ids, None)?);
+        assert!(!unpadded_on_host(&ids.to_dtype(DType::I64)?, Some(1))?);
         Ok(())
     }
 

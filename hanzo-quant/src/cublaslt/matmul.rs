@@ -311,6 +311,7 @@ pub trait MatmulShared {
 /// Configuration for [Matmul]
 #[derive(Debug, Copy, Clone)]
 pub struct MatmulConfig {
+    pub allow_tf32: bool,
     pub transa: bool,
     pub transb: bool,
     pub m: u64,
@@ -548,7 +549,12 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
         }
 
         // Matmul description
-        let matmul_desc = MatmulDesc::new(Self::compute_type(), sys::cudaDataType_t::CUDA_R_32F)?;
+        let compute = if cfg.allow_tf32 {
+            Self::compute_type()
+        } else {
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F
+        };
+        let matmul_desc = MatmulDesc::new(compute, sys::cudaDataType_t::CUDA_R_32F)?;
 
         // Set transa
         matmul_desc.set_transpose(cfg.transa, Matrix::A)?;

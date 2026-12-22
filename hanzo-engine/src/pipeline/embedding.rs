@@ -665,11 +665,10 @@ impl Loader for EmbeddingLoader {
         }
 
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
-        let pad_token = if device.is_cpu()
-            && pipeline_mapper
-                .get_unique_devices()
-                .iter()
-                .all(Device::is_cpu)
+        let mapped = pipeline_mapper.get_unique_devices();
+        let can_pad = (device.is_cpu() && mapped.iter().all(Device::is_cpu))
+            || (device.is_cuda() && !has_causal_attention && mapped.iter().all(Device::is_cuda));
+        let pad_token = if can_pad
             && matches!(
                 modules_config.get(1),
                 Some(EmbeddingModulePaths::Pooling { .. })

@@ -1,4 +1,5 @@
 use float8::F8E4M3;
+use hanzo_ml::cuda::cudarc::cublaslt::{result::CublasError, sys::cublasStatus_t};
 use hanzo_ml::cuda::cudarc::driver::{DevicePtr, DeviceRepr};
 use hanzo_ml::cuda::CudaDType;
 use std::ffi::c_int;
@@ -26,6 +27,50 @@ impl CublasLt {
         let inner = CudaBlasLT::new(dev.cuda_stream()).unwrap();
 
         Ok(Self(Arc::new(inner)))
+    }
+
+    /// Apply a biased projection with FP32 accumulation, including for full-precision inputs.
+    pub fn linear(&self, layer: &hanzo_nn::Linear, x: &Tensor) -> Result<Tensor> {
+        use hanzo_ml::Module;
+
+        let Some(bias) = layer.bias() else {
+            return layer.forward(x);
+        };
+        let weight = layer.weight();
+        let [batch, len, width] = *x.dims() else {
+            return layer.forward(x);
+        };
+        if !x.device().is_cuda()
+            || !Arc::ptr_eq(self.0.stream(), &x.device().as_cuda_device()?.cuda_stream())
+            || !matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            || [x, weight, bias]
+                .iter()
+                .any(|t| !t.is_contiguous() || t.track_op())
+        {
+            return layer.forward(x);
+        }
+
+        let op = CublasLTBatchMatmul {
+            cublaslt: self.0.clone(),
+            act: None,
+            c: None,
+            alpha: None,
+            beta: None,
+            allow_tf32: false,
+        };
+        let rows = x.reshape((1, batch * len, width))?;
+        match weight.unsqueeze(0)?.apply_op3(&rows, bias, op) {
+            Ok(y) => y.reshape((batch, len, ())),
+            Err(hanzo_ml::Error::Cuda(err))
+                if matches!(
+                    err.downcast_ref::<CublasError>(),
+                    Some(CublasError(cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED))
+                ) =>
+            {
+                layer.forward(x)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -199,6 +244,7 @@ impl CublasLTBatchMatmulF8Scalar {
             stride_b: Some(b_l.stride()[0] as i64),
             stride_c: Some(stride_c as i64),
             stride_bias: bias_stride,
+            allow_tf32: false,
             batch_size: Some(c_int::try_from(batch_size)?),
         };
 
@@ -347,6 +393,7 @@ impl hanzo_ml::CustomOp3 for CublasLTBatchMatmulF8Scalar {
 }
 
 pub struct CublasLTBatchMatmul {
+    allow_tf32: bool,
     pub cublaslt: Arc<CudaBlasLT>,
     pub act: Option<Activation>,
     pub c: Option<Tensor>,
@@ -441,6 +488,7 @@ impl CublasLTBatchMatmul {
             stride_b: Some(b_l.stride()[0] as i64),
             stride_c: Some(stride_c as i64),
             stride_bias: None,
+            allow_tf32: self.allow_tf32,
             batch_size: Some(c_int::try_from(batch_size)?),
         };
 
@@ -553,6 +601,7 @@ pub fn fused_batch_matmul(
     cublaslt: CublasLt,
 ) -> Result<Tensor> {
     let op = CublasLTBatchMatmul {
+        allow_tf32: true,
         act,
         cublaslt: cublaslt.0,
         c: out.cloned(),

@@ -712,10 +712,15 @@ See `docs/src/content/docs/` for detailed documentation on specific models and f
 ## Embeddings
 
 - `/v1/embeddings` sends one sequence per input. The scheduler groups equal lengths by default.
-  CPU BERT with a pad id and CPU Qwen3 can group short prompts in 16-token buckets up to 64 tokens
-  when pooling comes first. Pad only to the longest member. XLM-R needs its configured pad id
+  CPU and CUDA BERT with a pad id and CPU Qwen3 can group short prompts in 16-token buckets
+  up to 64 tokens when pooling comes first. Pad only to the longest member. XLM-R needs its configured pad id
   because zero is a real token. Qwen3 hides right padding causally. Pool each real prefix before
   applying the remaining sentence-transformers modules to the batch.
+- CUDA BERT uses the fused last-axis softmax for inference. For one sequence, cuBLAS reads
+  interleaved heads directly. Multiple sequences need contiguous heads because the stride
+  changes at the sequence boundary. Projections of at least 64 rows use a cuBLASLt bias
+  epilogue with FP32 compute when available. On discrete CUDA devices word tables of at
+  least 256 MiB live on the host. Only the selected rows move to the GPU.
 - CPU BERT and full causal Qwen3 attention use `embedding_models/cpu_attention.rs`. A 2,503-token
   input with 16 heads would materialize 100 million scores per layer. Parallelize over heads and
   64 query rows, normalize in FP32 and reuse each tile for the value product. Each GEMM inside
