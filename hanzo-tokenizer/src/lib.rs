@@ -381,7 +381,7 @@ impl Tokenizer {
                 let mut slices: Vec<String> = Vec::with_capacity(segment.len() / 4);
                 self.inner
                     .pre_tokenizer
-                    .split_for_byte_level(segment, true, &mut |piece, _| {
+                    .split_for_byte_level(segment, &mut |piece, _| {
                         slices.push(piece.to_owned())
                     });
                 if slices.len() >= PARALLEL_MIN_PIECES {
@@ -397,7 +397,7 @@ impl Tokenizer {
             let mut err: Option<TokenizerError> = None;
             self.inner
                 .pre_tokenizer
-                .split_for_byte_level(segment, true, &mut |piece, _| {
+                .split_for_byte_level(segment, &mut |piece, _| {
                     if err.is_none() {
                         if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                             err = Some(e);
@@ -494,7 +494,6 @@ impl Tokenizer {
             let mut err: Option<TokenizerError> = None;
             self.inner.pre_tokenizer.split_for_byte_level(
                 &norm,
-                raw_base == 0,
                 &mut |piece, local_end| {
                     if err.is_some() {
                         return;
@@ -545,7 +544,6 @@ impl Tokenizer {
                     let mut err: Option<TokenizerError> = None;
                     self.inner.pre_tokenizer.split_for_byte_level(
                         sub,
-                        raw_base == 0 && sub_start == 0,
                         &mut |piece, local_end| {
                             if err.is_some() {
                                 return;

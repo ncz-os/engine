@@ -447,12 +447,9 @@ impl PreTokenizer {
 
     /// Emit raw UTF-8 pieces for the pure-Split prefix of a ByteLevel pipeline
     /// (excluding the final `ByteLevel { add_prefix_space: false, use_regex: false }`).
-    /// `is_first_piece` marks this call's input as the first pre-tokenized
-    /// piece of the sequence (split index 0), which is what a
-    /// `prepend_scheme: first` Metaspace step tests.
-    pub(crate) fn split_for_byte_level<F>(&self, input: &str, is_first_piece: bool, emit: &mut F)
+    pub(crate) fn split_for_byte_level<'a, F>(&self, input: &'a str, mut emit: F)
     where
-        F: FnMut(&str, usize),
+        F: FnMut(&'a str, usize),
     {
         match self {
             Self::ByteLevel {
@@ -465,7 +462,7 @@ impl PreTokenizer {
             }
             Self::Sequence(items) => {
                 let chain = &items[..items.len() - 1];
-                run_chain_slices(chain, input, 0, is_first_piece, &mut *emit);
+                run_chain_slices(chain, input, 0, &mut emit);
             }
             _ => {}
         }
@@ -614,24 +611,9 @@ fn is_pure_split_step(pt: &PreTokenizer) -> bool {
     )
 }
 
-/// Walk the prefix of a ByteLevel pipeline, emitting raw UTF-8 slices in
-/// order. Every emitted slice borrows from `slice` (the caller's input), never
-/// from a temporary, so the signature is lifetime-free.
-///
-/// The steps are applied in configuration order. A `Metaspace` step rewrites
-/// bytes (it maps `' '` onto its replacement and may prepend one), so it emits
-/// owned pieces and every step after it runs on those. Steps before it are
-/// plain splits. Anything else the walker cannot apply (`Payload`-like steps
-/// it does not model) is rejected with a clear error instead of being
-/// silently dropped.
-fn run_chain_slices<F>(
-    chain: &[PreTokenizer],
-    slice: &str,
-    base_start: usize,
-    is_first_piece: bool,
-    emit: &mut F,
-) where
-    F: FnMut(&str, usize),
+fn run_chain_slices<'a, F>(chain: &[PreTokenizer], slice: &'a str, base_start: usize, emit: &mut F)
+where
+    F: FnMut(&'a str, usize),
 {
     if slice.is_empty() {
         return;
@@ -641,79 +623,23 @@ fn run_chain_slices<F>(
         return;
     };
     match first {
-        PreTokenizer::Metaspace { .. } => {
-            for part in metaspace_pieces(first, slice, base_start, is_first_piece) {
-                // `part.start` is the caller's input offset where the piece
-                // begins; a prepended replacement is zero-width and maps to
-                // the owner's start.
-                run_chain_slices(rest, &part.text, part.start, false, emit);
-            }
-        }
-        PreTokenizer::None
-        | PreTokenizer::Digits { .. }
-        | PreTokenizer::SplitFast(_)
-        | PreTokenizer::SplitGeneric(_) => {
-            run_split_step_slices(
-                first,
-                slice,
-                base_start,
-                &mut |sub, sub_start, sub_is_first| {
-                    run_chain_slices(rest, sub, sub_start, sub_is_first, emit);
-                },
-            );
-        }
-        PreTokenizer::ByteLevel {
-            add_prefix_space: false,
-            use_regex: false,
-        } => {
-            // A terminal byte-level step: the runnable chain ended here.
-            emit(slice, base_start + slice.len());
-        }
-        PreTokenizer::Sequence(items) => {
-            let mut nested: Vec<PreTokenizer> = items.clone();
-            nested.extend_from_slice(rest);
-            run_chain_slices(&nested, slice, base_start, is_first_piece, emit);
-        }
-        other => {
-            // No silent drop: an unsupported step is reported to the caller.
-            // The walker has no Result channel, so emit nothing and let the
-            // caller's slice count stay empty; config validation rejects these
-            // shapes before we ever get here.
-            debug_assert!(is_pure_split_step(other), "unhandled pre-tokenizer step");
-        }
-    }
-}
-
-/// Apply one pure-split step to `slice`, reporting each emitted sub-slice and
-/// the caller's input offset where it begins.
-fn run_split_step_slices(
-    pt: &PreTokenizer,
-    slice: &str,
-    base_start: usize,
-    visit: &mut dyn FnMut(&str, usize, bool),
-) {
-    let mut is_first_sub = true;
-    match pt {
-        PreTokenizer::None => visit(slice, base_start, is_first_sub),
+        PreTokenizer::None => run_chain_slices(rest, slice, base_start, emit),
         PreTokenizer::Digits { individual } => {
             split_digits(slice, *individual, |sub, end| {
-                let first = is_first_sub;
-                is_first_sub = false;
-                visit(sub, base_start + end - sub.len(), first);
+                let sub_start = base_start + end - sub.len();
+                run_chain_slices(rest, sub, sub_start, emit);
             });
         }
         PreTokenizer::SplitFast(kind) => {
             scan_fast(*kind, slice, |sub, end| {
-                let first = is_first_sub;
-                is_first_sub = false;
-                visit(sub, base_start + end - sub.len(), first);
+                let sub_start = base_start + end - sub.len();
+                run_chain_slices(rest, sub, sub_start, emit);
             });
         }
         PreTokenizer::SplitGeneric(gen) => {
             gen.split(slice, |sub, end| {
-                let first = is_first_sub;
-                is_first_sub = false;
-                visit(sub, base_start + end - sub.len(), first);
+                let sub_start = base_start + end - sub.len();
+                run_chain_slices(rest, sub, sub_start, emit);
             });
         }
         _ => {}
@@ -2197,33 +2123,6 @@ mod tests {
         let pieces = pt.pre_tokenize_general(" hello world");
         let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
         assert_eq!(actual, vec!["_hello", "world"], "got {actual:?}");
-    }
-
-    #[test]
-    fn metaspace_first_follows_piece_index_on_byte_level_walker() {
-        // Same shape on the `split_for_byte_level` walker path: the walker must
-        // treat this input as the first piece even when a split step precedes
-        // the Metaspace step.
-        let pt = json!({
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"String": " "}, "behavior": "Removed"},
-                {"type": "Metaspace", "replacement": "_", "prepend_scheme": "first"},
-                {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
-            ]
-        });
-        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
-        let mut out: Vec<String> = Vec::new();
-        pt.split_for_byte_level("hello world", true, &mut |piece, _| {
-            out.push(piece.to_owned())
-        });
-        assert_eq!(out, vec!["_hello", "world"], "got {out:?}");
-
-        // A tail call (not split index 0) must NOT prepend its first piece:
-        // " world" yields "world" unprepended.
-        let mut out: Vec<String> = Vec::new();
-        pt.split_for_byte_level(" world", false, &mut |piece, _| out.push(piece.to_owned()));
-        assert_eq!(out, vec!["_world"], "got {out:?}");
     }
 
     #[test]
