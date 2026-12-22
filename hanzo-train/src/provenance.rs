@@ -204,6 +204,8 @@ impl HardwareFingerprint {
             Device::Cpu => "cpu".to_string(),
             Device::Cuda(_) => "cuda".to_string(),
             Device::Metal(_) => "metal".to_string(),
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => "rocm".to_string(),
         };
         let cpu_threads = std::thread::available_parallelism()
             .map(|n| n.get())
