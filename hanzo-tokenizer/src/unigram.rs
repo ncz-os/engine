@@ -193,17 +193,25 @@ impl UnigramModel {
     }
 
     /// Viterbi best path over vocabulary tokens, allowing one unk per UTF-8
-    /// character when no vocab token starts at that character (fused unknowns).
+    /// character when no vocab token of exactly that character length starts at
+    /// that character (fused unknowns). Mirrors the reference best-path DP:
+    /// candidates accumulate scores and only replace an existing node on a
+    /// strict improvement, with the char-length check deciding whether the
+    /// unknown candidate is eligible at all.
     fn viterbi(&self, bytes: &[u8]) -> Result<Vec<u32>, TokenizerError> {
         let n = bytes.len();
+        // `best[i] = (score, id, start)` for the best path ending at byte `i`.
+        // `start` is recorded so backtracking can report piece lengths.
         let mut best: Vec<(f64, u32, usize)> = vec![(f64::NEG_INFINITY, 0, 0); n + 1];
         best[0] = (0.0, 0, 0);
-        for start in 0..n {
+        let mut start = 0usize;
+        while start < n {
             let base_score = best[start].0;
-            if !base_score.is_finite() {
-                continue;
-            }
-            // All vocab tokens starting at `start`, walking the trie once.
+            let mblen = utf8_char_len(&bytes[start..]);
+            let mut has_single_node = false;
+            // Walk the trie once, collecting every vocab token that begins at
+            // `start`. Total work per sentence is linear in the input, not in
+            // the vocabulary.
             let mut node: &Trie = &self.trie;
             let mut end = start + 1;
             while end <= n {
@@ -214,25 +222,26 @@ impl UnigramModel {
                 };
                 if let Some(id) = node.id {
                     let cand = base_score + self.vocab[id as usize].1;
-                    if cand > best[end].0 {
+                    if !best[end].0.is_finite() || cand > best[end].0 {
                         best[end] = (cand, id, end - start);
+                    }
+                    if end - start == mblen {
+                        has_single_node = true;
                     }
                 }
                 end += 1;
             }
-            // Fused unknown: when no vocab token covers this character,
-            // emit one unk for it (mirrors HF's fused-unknown DP).
-            let mblen = utf8_char_len(&bytes[start..]);
-            if self.trie_lookup(bytes, start, start + mblen).is_none() {
+            if !has_single_node {
                 if let Some(unk) = self.unk_id {
                     let cand = self.unk_score + base_score;
-                    if cand > best[start + mblen].0 {
+                    if !best[start + mblen].0.is_finite() || cand > best[start + mblen].0 {
                         best[start + mblen] = (cand, unk, mblen);
                     }
                 }
             }
+            start += mblen;
         }
-        Self::backtrack(&best, n)
+        self.backtrack(&best, n)
     }
 
     /// Viterbi with byte fallback: identical to [`Self::viterbi`] but every
@@ -241,11 +250,11 @@ impl UnigramModel {
         let n = bytes.len();
         let mut best: Vec<(f64, u32, usize)> = vec![(f64::NEG_INFINITY, 0, 0); n + 1];
         best[0] = (0.0, 0, 0);
-        for start in 0..n {
+        let mut start = 0usize;
+        while start < n {
             let base_score = best[start].0;
-            if !base_score.is_finite() {
-                continue;
-            }
+            let mblen = utf8_char_len(&bytes[start..]);
+            let mut has_single_node = false;
             let mut node: &Trie = &self.trie;
             let mut end = start + 1;
             while end <= n {
@@ -256,8 +265,11 @@ impl UnigramModel {
                 };
                 if let Some(id) = node.id {
                     let cand = base_score + self.vocab[id as usize].1;
-                    if cand > best[end].0 {
+                    if !best[end].0.is_finite() || cand > best[end].0 {
                         best[end] = (cand, id, end - start);
+                    }
+                    if end - start == mblen {
+                        has_single_node = true;
                     }
                 }
                 end += 1;
@@ -273,15 +285,25 @@ impl UnigramModel {
                     bytes[start]
                 )));
             };
+            if !has_single_node {
+                if let Some(unk) = self.unk_id {
+                    let cand = self.unk_score + base_score;
+                    if !best[start + mblen].0.is_finite() || cand > best[start + mblen].0 {
+                        best[start + mblen] = (cand, unk, mblen);
+                    }
+                }
+            }
+            // Byte fallback candidate for this byte.
             let cand = base_score + self.vocab[bid as usize].1;
-            if cand > best[start + 1].0 {
+            if !best[start + 1].0.is_finite() || cand > best[start + 1].0 {
                 best[start + 1] = (cand, bid, 1);
             }
+            start += mblen;
         }
-        Self::backtrack(&best, n)
+        self.backtrack(&best, n)
     }
 
-    fn backtrack(best: &[(f64, u32, usize)], n: usize) -> Result<Vec<u32>, TokenizerError> {
+    fn backtrack(&self, best: &[(f64, u32, usize)], n: usize) -> Result<Vec<u32>, TokenizerError> {
         if !best[n].0.is_finite() {
             return Err(TokenizerError::MissingVocabToken(
                 "Unigram piece not in vocab and `unk_id` is missing".to_string(),
@@ -295,20 +317,19 @@ impl UnigramModel {
             end -= len;
         }
         ids.reverse();
-        Ok(ids)
-    }
-
-    /// Longest-prefix trie walk from `start`, returning `(id, byte_len)`.
-    fn trie_lookup(&self, bytes: &[u8], start: usize, end: usize) -> Option<(u32, usize)> {
-        let mut node: &Trie = &self.trie;
-        let mut last: Option<(u32, usize)> = None;
-        for (k, &b) in bytes[start..end].iter().enumerate() {
-            node = node.children.get(&b)?;
-            if let Some(id) = node.id {
-                last = Some((id, k + 1));
+        // Unigram fuses consecutive unknowns into a single unk id, matching
+        // the reference model's `fuse_unk` default.
+        if let Some(unk) = self.unk_id {
+            let mut fused: Vec<u32> = Vec::with_capacity(ids.len());
+            for id in ids {
+                if id == unk && fused.last() == Some(&unk) {
+                    continue;
+                }
+                fused.push(id);
             }
+            return Ok(fused);
         }
-        last
+        Ok(ids)
     }
 }
 
@@ -347,10 +368,7 @@ mod tests {
             "vocab": vocab,
         });
         if byte_fallback {
-            let mut vals: Vec<serde_json::Value> = entry["vocab"]
-                .as_array()
-                .unwrap()
-                .clone();
+            let mut vals: Vec<serde_json::Value> = entry["vocab"].as_array().unwrap().clone();
             for b in 0u16..=255 {
                 vals.push(json!([format!("<0x{b:02X}>"), -3.0]));
             }

@@ -83,7 +83,9 @@ pub(crate) enum Model {
 impl Model {
     pub(crate) fn from_value(value: &Value) -> Result<Self, TokenizerError> {
         match value.get("type").and_then(Value::as_str) {
-            Some("Bpe") => Ok(Self::Bpe(BpeModel::from_value(value)?)),
+            // `tokenizer.json` spells the model `BPE`; accept `Bpe` too so that
+            // hand-written and re-serialized configs keep loading.
+            Some("BPE") | Some("Bpe") => Ok(Self::Bpe(BpeModel::from_value(value)?)),
             Some("Unigram") => Ok(Self::Unigram(UnigramModel::from_value(value)?)),
             other => Err(TokenizerError::Unsupported(format!(
                 "unsupported model type: {}",
@@ -373,14 +375,15 @@ impl Tokenizer {
 
         if self.inner.fast_byte_level {
             if segment.len() >= PARALLEL_BYTE_THRESHOLD && rayon::current_num_threads() > 1 {
-                let mut slices = Vec::with_capacity(segment.len() / 4);
+                let mut slices: Vec<String> = Vec::with_capacity(segment.len() / 4);
                 self.inner
                     .pre_tokenizer
-                    .split_for_byte_level(segment, |piece, _| slices.push(piece));
+                    .split_for_byte_level(segment, &mut |piece, _| slices.push(piece.to_owned()));
                 if slices.len() >= PARALLEL_MIN_PIECES {
-                    return self.encode_byte_level_slices_parallel(&slices, out);
+                    let refs: Vec<&str> = slices.iter().map(String::as_str).collect();
+                    return self.encode_byte_level_slices_parallel(&refs, out);
                 }
-                for piece in slices {
+                for piece in &slices {
                     self.inner.model.encode_byte_level_piece(piece, out)?;
                 }
                 return Ok(());
@@ -389,7 +392,7 @@ impl Tokenizer {
             let mut err: Option<TokenizerError> = None;
             self.inner
                 .pre_tokenizer
-                .split_for_byte_level(segment, |piece, _| {
+                .split_for_byte_level(segment, &mut |piece, _| {
                     if err.is_none() {
                         if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                             err = Some(e);
@@ -436,7 +439,9 @@ impl Tokenizer {
             .map(|chunk| {
                 let mut local = Vec::with_capacity(chunk.len() * 2);
                 for piece in chunk {
-                    self.inner.model.encode_byte_level_piece(piece, &mut local)?;
+                    self.inner
+                        .model
+                        .encode_byte_level_piece(piece, &mut local)?;
                 }
                 Ok(local)
             })
@@ -480,7 +485,7 @@ impl Tokenizer {
             let mut err: Option<TokenizerError> = None;
             self.inner
                 .pre_tokenizer
-                .split_for_byte_level(&norm, |piece, local_end| {
+                .split_for_byte_level(&norm, &mut |piece, local_end| {
                     if err.is_some() {
                         return;
                     }
@@ -529,7 +534,7 @@ impl Tokenizer {
                     let mut err: Option<TokenizerError> = None;
                     self.inner
                         .pre_tokenizer
-                        .split_for_byte_level(sub, |piece, local_end| {
+                        .split_for_byte_level(sub, &mut |piece, local_end| {
                             if err.is_some() {
                                 return;
                             }

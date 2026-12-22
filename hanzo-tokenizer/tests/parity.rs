@@ -906,3 +906,259 @@ fn concurrent_16_thread_encoding_parity() {
         h.join().expect("worker thread panicked");
     }
 }
+
+/// A minimal SentencePiece `precompiled_charsmap`: a one-entry double-array
+/// trie that rewrites U+00E9 ("é") to "e". Small enough to embed, but it
+/// exercises the real parse and rewrite path of the `Precompiled` normalizer.
+const TINY_PRECOMPILED_CHARSMAP: &str = concat!(
+    "AAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACpBQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwwQAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AABlAA==",
+);
+
+/// Vocabulary for the synthetic Unigram configs below: a handful of subword
+/// pieces plus per-character entries so that best-path choices are exercised.
+fn synthetic_unigram_vocab(byte_fallback: bool) -> Vec<(String, f64)> {
+    let mut vocab: Vec<(String, f64)> = vec![
+        ("<bos>".to_string(), 0.0),
+        ("<eos>".to_string(), 0.0),
+        ("<unk>".to_string(), 0.0),
+    ];
+    let pieces = [
+        ("▁hello", -0.5),
+        ("▁world", -0.6),
+        ("▁", -1.0),
+        ("hello", -0.9),
+        ("world", -1.0),
+        ("he", -1.4),
+        ("ll", -1.5),
+        ("lo", -1.3),
+        ("wo", -1.6),
+        ("rl", -1.8),
+        ("ld", -1.7),
+        ("▁the", -0.8),
+        ("the", -1.1),
+        ("▁a", -1.2),
+        ("a", -1.3),
+        ("▁b", -1.4),
+        ("b", -1.5),
+        ("▁c", -1.6),
+        ("c", -1.7),
+        ("ab", -1.2),
+        ("bc", -1.1),
+        ("abc", -0.4),
+        ("12", -1.1),
+        ("123", -0.7),
+        ("▁!", -1.9),
+        ("!", -2.0),
+        ("▁,", -2.1),
+        (",", -2.2),
+        ("▁.", -2.3),
+        (".", -2.4),
+        ("▁\\", -2.5),
+        ("\\", -2.6),
+        ("▁é", -1.1),
+        ("é", -1.2),
+        ("▁你", -1.1),
+        ("你", -1.2),
+        ("▁好", -1.1),
+        ("好", -1.2),
+        ("▁世", -1.1),
+        ("世", -1.2),
+        ("▁界", -1.1),
+        ("界", -1.2),
+        ("▁🚀", -1.1),
+        ("🚀", -1.2),
+        ("▁ ", -2.7),
+        (" ", -2.8),
+        ("\n", -2.9),
+        ("▁\n", -2.95),
+    ];
+    for (tok, score) in pieces {
+        vocab.push((tok.to_string(), score));
+    }
+    if byte_fallback {
+        for b in 0u16..=255 {
+            vocab.push((format!("<0x{b:02X}>"), -12.0));
+        }
+    }
+    vocab
+}
+
+fn synthetic_unigram_config(
+    normalizer: serde_json::Value,
+    pre_tokenizer: serde_json::Value,
+    post_processor: serde_json::Value,
+    added_tokens: serde_json::Value,
+    unk_id: Option<u32>,
+    byte_fallback: bool,
+) -> Vec<u8> {
+    let vocab: Vec<serde_json::Value> = synthetic_unigram_vocab(byte_fallback)
+        .into_iter()
+        .map(|(tok, score)| json!([tok, score]))
+        .collect();
+    serde_json::to_vec(&json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": normalizer,
+        "pre_tokenizer": pre_tokenizer,
+        "post_processor": post_processor,
+        "decoder": null,
+        "model": {
+            "type": "Unigram",
+            "unk_id": unk_id,
+            "byte_fallback": byte_fallback,
+            "vocab": vocab,
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn synthetic_unigram_metaspace_parity() {
+    let xlmr_post = json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 0}}
+        ],
+        "pair": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 1}},
+            {"Sequence": {"id": "B", "type_id": 1}},
+            {"SpecialToken": {"id": "</s>", "type_id": 1}}
+        ],
+        "special_tokens": {
+            "<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]},
+            "</s>": {"id": "</s>", "ids": [1], "tokens": ["</s>"]}
+        }
+    });
+    let added = json!([
+        {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 2, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+
+    let metaspace_variants = [
+        json!({"type": "Metaspace", "replacement": "▁", "add_prefix_space": true}),
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}),
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": true}),
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "never", "split": true}),
+        json!({"type": "Metaspace", "replacement": "▁", "add_prefix_space": false, "prepend_scheme": "never", "split": true}),
+        json!({"type": "Metaspace", "replacement": "_", "prepend_scheme": "always", "split": true}),
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": false}),
+    ];
+
+    let samples = [
+        "",
+        " ",
+        "   ",
+        "hello world",
+        " hello world",
+        "hello  world!",
+        "the world, a bc abc",
+        "ab abc abcd",
+        "12 123 1234",
+        "a b c ab bc",
+        "é 你好 世界 🚀",
+        "hello\nworld",
+        "hello world\n",
+        "\n\nhello   world\t\n",
+        "\\path\\to\\file",
+        "héllo wörld",
+        "A B C 1 12 123",
+    ];
+
+    for (i, pre) in metaspace_variants.into_iter().enumerate() {
+        let cfg = synthetic_unigram_config(
+            json!(null),
+            pre.clone(),
+            xlmr_post.clone(),
+            added.clone(),
+            Some(2),
+            false,
+        );
+        assert_parity_bytes(&cfg, &samples);
+        // `i` only matters for keeping the closure from collapsing duplicates.
+        let _ = i;
+    }
+}
+
+#[test]
+fn synthetic_unigram_metaspace_precompiled_parity() {
+    // A Sequence[Precompiled, Replace] normalizer over Metaspace + Unigram is
+    // the shape used by XLM-RoBERTa and BGE-M3. The precompiled charsmap below
+    // is the one from the reference SentencePiece normalizer set: it only
+    // rewrites code points that need a composed/space-normalized form.
+    let charsmap = TINY_PRECOMPILED_CHARSMAP;
+    let normalizer = json!({
+        "type": "Sequence",
+        "normalizers": [
+            {"type": "Precompiled", "precompiled_charsmap": charsmap},
+            {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}
+        ]
+    });
+    let pre = json!({"type": "Metaspace", "replacement": "▁", "add_prefix_space": true});
+    let post = json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 0}}
+        ],
+        "pair": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 0}},
+            {"SpecialToken": {"id": "</s>", "type_id": 1}},
+            {"Sequence": {"id": "B", "type_id": 1}},
+            {"SpecialToken": {"id": "</s>", "type_id": 1}}
+        ],
+        "special_tokens": {
+            "<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]},
+            "</s>": {"id": "</s>", "ids": [1], "tokens": ["</s>"]}
+        }
+    });
+    let added = json!([
+        {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 2, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+
+    let cfg = synthetic_unigram_config(normalizer, pre, post, added, Some(2), false);
+    assert_parity_bytes(
+        &cfg,
+        &[
+            "",
+            "hello world",
+            "hello   world",
+            "  hello  world  ",
+            "é 你好 世界 🚀",
+            "café\tcafe\u{0301}",
+            "the world, a bc abc",
+            "12 123 1234",
+            "hello\nworld",
+        ],
+    );
+}
