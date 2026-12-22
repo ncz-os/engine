@@ -77,7 +77,10 @@ pub(crate) fn from_mmaped_safetensors(
     get_device_for_tensor: Arc<dyn Fn(String) -> DeviceForLoadTensor + Send + Sync + 'static>,
 ) -> Result<ShardedVarBuilder> {
     let use_no_mmap = std::env::var(NO_MMAP).is_ok_and(|x| x == "1");
-    if xlora_paths.is_empty() && !use_no_mmap {
+    let all_safetensors = paths
+        .iter()
+        .all(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"));
+    if xlora_paths.is_empty() && !use_no_mmap && all_safetensors {
         if !silent {
             tracing::debug!("Loading model using mmap strategy.");
         }

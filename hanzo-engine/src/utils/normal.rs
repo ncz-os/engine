@@ -54,6 +54,10 @@ impl FromStr for ModelDType {
 /// Type which can be converted to a DType
 pub trait TryIntoDType {
     fn try_into_dtype(&self, devices: &[&Device]) -> Result<DType>;
+    /// Returns `true` when the caller requested automatic dtype selection (`ModelDType::Auto`).
+    fn is_auto(&self) -> bool {
+        false
+    }
 }
 
 impl TryIntoDType for DType {
@@ -190,6 +194,10 @@ impl TryIntoDType for ModelDType {
         };
         once_log_info(format!("DType selected is {dtype:?}."));
         Ok(dtype)
+    }
+
+    fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 

@@ -44,7 +44,7 @@ pub use auto::{AutoLoader, AutoLoaderBuilder};
 use chat_template::ChatTemplate;
 pub use diffusion::{DiffusionLoader, DiffusionLoaderBuilder};
 pub use diffusion_lm::DiffusionLmLoader;
-pub(crate) use embedding::EmbeddingLoadContext;
+pub(crate) use embedding::{resolve_embedding_auto_dtype, EmbeddingLoadContext};
 pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificConfig};
 pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig};
@@ -77,7 +77,7 @@ pub use loaders::{
     Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader, Qwen3Loader, Qwen3MoELoader,
     Qwen3NextLoader, Qwen3OmniLoader, Qwen3VLLoader, Qwen3VLMoELoader, Qwen3_5Loader,
     Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader,
-    VLlamaLoader, VoxtralLoader, Zen6Loader,
+    VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
 };
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_device_layers_for_loader(

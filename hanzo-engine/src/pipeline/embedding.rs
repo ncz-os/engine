@@ -21,7 +21,7 @@ use crate::pipeline::EmbeddingModel;
 use crate::pipeline::EmbeddingModelLoader;
 use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths};
 use crate::pipeline::{
-    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, Qwen3EmbeddingLoader,
+    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, Qwen3EmbeddingLoader, XLMRobertaLoader,
 };
 use crate::pipeline::{ChatTemplate, EmbeddingModelPaths, IsqOrganization, Processor};
 use crate::prefix_cacher::PrefixCacheManagerV2;
@@ -40,7 +40,7 @@ use crate::{
 };
 use anyhow::Context;
 use anyhow::Result;
-use hanzo_ml::{Device, Tensor};
+use hanzo_ml::{DType, Device, Tensor};
 use hanzo_nn::{Linear, Module};
 use hanzo_quant::log::once_log_info;
 use hanzo_quant::safetensors::MmapedSafetensors;
@@ -59,6 +59,23 @@ use std::sync::{Arc, RwLock};
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
+
+/// Steer `ModelDType::Auto` from `BF16` to `F16` on GPU/Metal for encoders whose norms, pooling,
+/// and SDPA run in F32 (e.g. XLM-RoBERTa / BGE-M3 and BERT), yielding higher 10-bit mantissa
+/// precision and faster Metal throughput out of the box without affecting explicit `--dtype` or
+/// BF16-requiring models like EmbeddingGemma 2.
+pub(crate) fn resolve_embedding_auto_dtype(
+    resolved: DType,
+    is_auto: bool,
+    prefer_f16: bool,
+    on_gpu: bool,
+) -> DType {
+    if is_auto && prefer_f16 && on_gpu && resolved == DType::BF16 {
+        DType::F16
+    } else {
+        resolved
+    }
+}
 
 pub struct EmbeddingPipeline {
     model: Box<dyn EmbeddingModel + Send + Sync>,
@@ -176,6 +193,7 @@ impl EmbeddingLoaderBuilder {
             Some(EmbeddingLoaderType::EmbeddingGemma2) => Box::new(EmbeddingGemma2Loader),
             Some(EmbeddingLoaderType::Qwen3Embedding) => Box::new(Qwen3EmbeddingLoader),
             Some(EmbeddingLoaderType::Bert) => Box::new(BertLoader),
+            Some(EmbeddingLoaderType::XLMRoberta) => Box::new(XLMRobertaLoader),
             Some(EmbeddingLoaderType::Ijepa) => unreachable!("I-JEPA handled above"),
             None => Box::new(AutoEmbeddingLoader),
         };
@@ -290,6 +308,11 @@ impl Loader for EmbeddingLoader {
         };
         crate::utils::cuda_mempool::set_pool_retain_all(&device)?;
 
+        let prefer_f16 = self.inner.prefer_f16_auto_dtype(&config)?;
+        let on_gpu = available_devices
+            .iter()
+            .all(|d| !d.is_cpu() && !d.is_vulkan());
+
         // If auto, convert to Map if not using nccl
         if use_nccl || use_ring() {
             mapper = DeviceMapSetting::DummyNccl {
@@ -297,7 +320,12 @@ impl Loader for EmbeddingLoader {
             };
         } else if let DeviceMapSetting::Auto(params) = mapper.clone() {
             // Initial dtype
-            let dtype = dtype.try_into_dtype(&available_devices.iter().collect::<Vec<_>>())?;
+            let dtype = resolve_embedding_auto_dtype(
+                dtype.try_into_dtype(&available_devices.iter().collect::<Vec<_>>())?,
+                dtype.is_auto(),
+                prefer_f16,
+                on_gpu,
+            );
 
             // ISQ or UQFF: quantized path
             // Match logic below where UQFF has priority
@@ -431,7 +459,14 @@ impl Loader for EmbeddingLoader {
             let device = mapper.device_for(layer, false).cloned();
             layer_devices.push(device);
         }
-        let dtype = mapper.get_min_dtype(dtype)?;
+        let resolved_dtype = mapper.get_min_dtype(dtype)?;
+        let dtype =
+            resolve_embedding_auto_dtype(resolved_dtype, dtype.is_auto(), prefer_f16, on_gpu);
+        if dtype != resolved_dtype {
+            info!(
+                "Auto dtype preferring {dtype:?} over {resolved_dtype:?} for encoder embedding model."
+            );
+        }
 
         trace!("Model config: {:?}", self.inner.get_config_repr(&config)?);
         if crate::using_flash_attn() {

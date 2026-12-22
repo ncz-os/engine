@@ -8,15 +8,16 @@
 //! - thenlper/gte-small
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
+use hanzo_ml::{DType, Device, Module, Result, Tensor};
 use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig, Linear};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
+    attention::{AttentionMask, SdpaParams},
     device_map::DeviceMapper,
-    layers::{embedding, layer_norm, linear, Activation},
+    layers::{embedding, linear, Activation, Sdpa},
     paged_attention::AttentionImplementation,
     pipeline::{
         text_models_inputs_processor::FlashParams, EmbeddingModel, IsqModel, NormalLoadingMetadata,
@@ -70,12 +71,55 @@ impl BertConfig {
     }
 }
 
+/// LayerNorm that always accumulates mean/variance/scale in `F32` before casting back to the
+/// caller's dtype (matching PyTorch `F.layer_norm` and `llama.cpp`). Prevents FP16 variance
+/// overflow on deep post-norm encoders such as BGE-M3 / XLM-RoBERTa-Large.
+pub(crate) struct F32LayerNorm {
+    inner: LayerNorm,
+}
+
+impl F32LayerNorm {
+    pub(crate) fn new(size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        let config = LayerNormConfig {
+            eps,
+            ..Default::default()
+        };
+        let weight = vb.get(size, "weight")?.to_dtype(DType::F32)?;
+        let inner = if config.affine {
+            let bias = vb.get(size, "bias")?.to_dtype(DType::F32)?;
+            LayerNorm::new(weight, bias, config.eps)
+        } else {
+            LayerNorm::new_no_bias(weight, config.eps)
+        };
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn forward_f32(&self, xs_f32: &Tensor) -> Result<Tensor> {
+        self.inner.forward(xs_f32)
+    }
+
+    pub(crate) fn forward_with_residual(
+        &self,
+        hidden_states: &Tensor,
+        residual: &Tensor,
+    ) -> Result<Tensor> {
+        let orig_dtype = residual.dtype();
+        if orig_dtype != DType::F32 {
+            let sum = (hidden_states.to_dtype(DType::F32)? + residual.to_dtype(DType::F32)?)?;
+            self.inner.forward(&sum)?.to_dtype(orig_dtype)
+        } else {
+            let sum = (hidden_states + residual)?;
+            self.inner.forward(&sum)
+        }
+    }
+}
+
 /// BERT embeddings: word + position + token_type + LayerNorm
 struct BertEmbeddings {
     word_embeddings: Embedding,
     position_embeddings: Embedding,
     token_type_embeddings: Embedding,
-    layer_norm: LayerNorm,
+    layer_norm: F32LayerNorm,
 }
 
 impl BertEmbeddings {
@@ -98,11 +142,7 @@ impl BertEmbeddings {
             vb.pp("token_type_embeddings"),
             &None,
         )?;
-        let ln_config = LayerNormConfig {
-            eps: cfg.layer_norm_eps,
-            ..Default::default()
-        };
-        let ln = layer_norm(cfg.hidden_size, ln_config, vb.pp("LayerNorm"))?;
+        let ln = F32LayerNorm::new(cfg.hidden_size, cfg.layer_norm_eps, vb.pp("LayerNorm"))?;
 
         Ok(Self {
             word_embeddings,
@@ -118,6 +158,7 @@ impl BertEmbeddings {
 
         // Word embeddings
         let word_embeds = self.word_embeddings.forward(input_ids)?;
+        let orig_dtype = word_embeds.dtype();
 
         // Position embeddings (0, 1, 2, ..., seq_len-1)
         let position_ids = Tensor::arange(0u32, seq_len as u32, device)?
@@ -134,21 +175,28 @@ impl BertEmbeddings {
             }
         };
 
-        // Combine embeddings
-        let embeddings = (word_embeds + position_embeds)?.add(&token_type_embeds)?;
-
-        // LayerNorm
-        self.layer_norm.forward(&embeddings)
+        // Sum embeddings and apply LayerNorm in F32 to prevent FP16 overflow.
+        if orig_dtype != DType::F32 {
+            let sum = ((word_embeds.to_dtype(DType::F32)?
+                + position_embeds.to_dtype(DType::F32)?)?
+                + token_type_embeds.to_dtype(DType::F32)?)?;
+            self.layer_norm.forward_f32(&sum)?.to_dtype(orig_dtype)
+        } else {
+            let sum = ((word_embeds + position_embeds)? + token_type_embeds)?;
+            self.layer_norm.forward_f32(&sum)
+        }
     }
 }
 
-/// BERT self-attention (using hanzo_nn::Linear instead of QuantMethod)
+/// BERT self-attention backed by fused [`Sdpa`] (Metal `steel_attention`, CUDA FlashAttention,
+/// or CPU/tiled F32 SDPA).
 struct BertSelfAttention {
     query: Linear,
     key: Linear,
     value: Linear,
     num_attention_heads: usize,
     attention_head_size: usize,
+    sdpa_params: SdpaParams,
 }
 
 impl BertSelfAttention {
@@ -166,6 +214,13 @@ impl BertSelfAttention {
             value,
             num_attention_heads: cfg.num_attention_heads,
             attention_head_size,
+            sdpa_params: SdpaParams {
+                n_kv_groups: 1,
+                softcap: None,
+                softmax_scale: 1.0 / (attention_head_size as f32).sqrt(),
+                sliding_window: None,
+                sinks: None,
+            },
         })
     }
 
@@ -180,44 +235,37 @@ impl BertSelfAttention {
         .transpose(1, 2)
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
         tracing::debug!("BertSelfAttention input shape: {:?}", hidden_states.shape());
 
         let query = self.query.forward(hidden_states)?;
         let key = self.key.forward(hidden_states)?;
         let value = self.value.forward(hidden_states)?;
 
-        tracing::debug!("After Q/K/V projection - query shape: {:?}", query.shape());
-
         let query = self.transpose_for_scores(&query)?.contiguous()?;
         let key = self.transpose_for_scores(&key)?.contiguous()?;
         let value = self.transpose_for_scores(&value)?.contiguous()?;
 
-        tracing::debug!(
-            "After transpose_for_scores - query shape: {:?}, key shape: {:?}",
-            query.shape(),
-            key.shape()
-        );
-
-        // Scaled dot-product attention
-        // key shape: (batch, num_heads, seq_len, head_dim)
-        // need to transpose last two dims to get (batch, num_heads, head_dim, seq_len)
-        let key_t = key.transpose(2, 3)?.contiguous()?;
-        tracing::debug!("key_t shape: {:?}", key_t.shape());
-
-        let attention_scores = query.matmul(&key_t)?;
-        let scale = (self.attention_head_size as f64).sqrt();
-        let attention_scores = (attention_scores / scale)?;
-
-        // Apply attention mask if provided
-        let attention_scores = match attention_mask {
-            Some(mask) => attention_scores.broadcast_add(mask)?,
-            None => attention_scores,
+        let attn_mask = match attention_mask {
+            Some(mask) => AttentionMask::Custom(mask.clone()),
+            None => AttentionMask::None,
         };
+        let mut bidir_flash = flash_params.clone();
+        bidir_flash.causal = false;
 
-        let attention_probs = hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?;
-
-        let context = attention_probs.matmul(&value)?;
+        let context = Sdpa.run_attention(
+            &query,
+            &key,
+            &value,
+            &attn_mask,
+            Some(&bidir_flash),
+            &self.sdpa_params,
+        )?;
         let context = context.transpose(1, 2)?;
         let (batch_size, seq_len, _, _) = context.dims4()?;
         context.reshape((
@@ -228,28 +276,25 @@ impl BertSelfAttention {
     }
 }
 
-/// BERT self-output (output projection + residual + layernorm)
+/// BERT self-output (output projection + F32 residual + F32 layernorm)
 struct BertSelfOutput {
     dense: Linear,
-    layer_norm: LayerNorm,
+    layer_norm: F32LayerNorm,
 }
 
 impl BertSelfOutput {
     fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let dense = linear(cfg.hidden_size, cfg.hidden_size, vb.pp("dense"))?;
-        let ln_config = LayerNormConfig {
-            eps: cfg.layer_norm_eps,
-            ..Default::default()
-        };
-        let layer_norm = layer_norm(cfg.hidden_size, ln_config, vb.pp("LayerNorm"))?;
+        let layer_norm =
+            F32LayerNorm::new(cfg.hidden_size, cfg.layer_norm_eps, vb.pp("LayerNorm"))?;
 
         Ok(Self { dense, layer_norm })
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
         let hidden_states = self.dense.forward(hidden_states)?;
-        let hidden_states = (hidden_states + input_tensor)?;
-        self.layer_norm.forward(&hidden_states)
+        self.layer_norm
+            .forward_with_residual(&hidden_states, input_tensor)
     }
 }
 
@@ -269,8 +314,15 @@ impl BertAttention {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
-        let self_output = self.self_attention.forward(hidden_states, attention_mask)?;
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
+        let self_output =
+            self.self_attention
+                .forward(hidden_states, attention_mask, flash_params)?;
         self.output.forward(&self_output, hidden_states)
     }
 }
@@ -296,28 +348,25 @@ impl BertIntermediate {
     }
 }
 
-/// BERT output layer (FFN contraction + residual + layernorm)
+/// BERT output layer (FFN contraction + F32 residual + F32 layernorm)
 struct BertOutput {
     dense: Linear,
-    layer_norm: LayerNorm,
+    layer_norm: F32LayerNorm,
 }
 
 impl BertOutput {
     fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let dense = linear(cfg.intermediate_size, cfg.hidden_size, vb.pp("dense"))?;
-        let ln_config = LayerNormConfig {
-            eps: cfg.layer_norm_eps,
-            ..Default::default()
-        };
-        let layer_norm = layer_norm(cfg.hidden_size, ln_config, vb.pp("LayerNorm"))?;
+        let layer_norm =
+            F32LayerNorm::new(cfg.hidden_size, cfg.layer_norm_eps, vb.pp("LayerNorm"))?;
 
         Ok(Self { dense, layer_norm })
     }
 
     fn forward(&self, hidden_states: &Tensor, input_tensor: &Tensor) -> Result<Tensor> {
         let hidden_states = self.dense.forward(hidden_states)?;
-        let hidden_states = (hidden_states + input_tensor)?;
-        self.layer_norm.forward(&hidden_states)
+        self.layer_norm
+            .forward_with_residual(&hidden_states, input_tensor)
     }
 }
 
@@ -340,20 +389,27 @@ impl BertLayer {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
-        let attention_output = self.attention.forward(hidden_states, attention_mask)?;
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
+        let attention_output =
+            self.attention
+                .forward(hidden_states, attention_mask, flash_params)?;
         let intermediate_output = self.intermediate.forward(&attention_output)?;
         self.output.forward(&intermediate_output, &attention_output)
     }
 }
 
 /// BERT encoder (stack of transformer layers)
-struct BertEncoder {
+pub(crate) struct BertEncoder {
     layers: Vec<BertLayer>,
 }
 
 impl BertEncoder {
-    fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    pub(crate) fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(BertLayer::new(cfg, vb.pp(format!("layer.{i}")))?);
@@ -361,13 +417,56 @@ impl BertEncoder {
         Ok(Self { layers })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+    pub(crate) fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
         let mut hidden_states = hidden_states.clone();
         for layer in &self.layers {
-            hidden_states = layer.forward(&hidden_states, attention_mask)?;
+            hidden_states = layer.forward(&hidden_states, attention_mask, flash_params)?;
         }
         Ok(hidden_states)
     }
+}
+
+/// Create additive attention mask `[batch_size, 1, 1, seq_len]` masking `pad_token_id`.
+///
+/// Returns `Ok(None)` when `pad_token_id` is absent or no token in `input_ids` equals
+/// `pad_token_id`, allowing fused SDPA kernels (Metal `steel_attention`, CUDA FlashAttention,
+/// CPU FlashAttention) to run their unmasked O(L) fast path.
+pub(crate) fn make_attention_mask(
+    input_ids: &Tensor,
+    pad_token_id: Option<usize>,
+) -> Result<Option<Tensor>> {
+    let Some(pad_id) = pad_token_id else {
+        return Ok(None);
+    };
+    let pad_u32 = pad_id as u32;
+    let has_pad = input_ids
+        .to_vec2::<u32>()?
+        .iter()
+        .any(|row| row.contains(&pad_u32));
+    if !has_pad {
+        return Ok(None);
+    }
+
+    // 1 for real tokens, 0 for padding
+    let attention_mask = input_ids.ne(pad_u32)?.to_dtype(DType::F32)?;
+
+    // Expand to [batch_size, 1, 1, seq_len] for broadcasting
+    let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
+
+    // Convert to attention bias: 0 -> large negative, 1 -> 0
+    // Using -10000.0 instead of NEG_INFINITY to avoid BF16/F16 precision issues
+    // (1.0 - mask) * -10000.0
+    let ones = Tensor::ones_like(&extended_mask)?;
+    let inverted = ones.sub(&extended_mask)?;
+    let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
+    let extended_mask = inverted.broadcast_mul(&mask_value)?;
+
+    Ok(Some(extended_mask))
 }
 
 /// Main BERT model for embeddings
@@ -409,35 +508,12 @@ impl BertEmbeddingModel {
 
     /// Create attention mask from input_ids (mask padding tokens)
     fn make_attention_mask(&self, input_ids: &Tensor) -> Result<Option<Tensor>> {
-        let (batch_size, seq_len) = input_ids.dims2()?;
-
-        // Create mask based on pad_token_id if available
-        let attention_mask = if let Some(pad_id) = self.cfg.pad_token_id {
-            // 1 for real tokens, 0 for padding
-            let mask = input_ids.ne(pad_id as u32)?;
-            mask.to_dtype(DType::F32)?
-        } else {
-            // No padding - all ones
-            Tensor::ones((batch_size, seq_len), DType::F32, input_ids.device())?
-        };
-
-        // Expand to [batch_size, 1, 1, seq_len] for broadcasting
-        let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
-
-        // Convert to attention bias: 0 -> large negative, 1 -> 0
-        // Using -10000.0 instead of NEG_INFINITY to avoid BF16 precision issues
-        // (1.0 - mask) * -10000.0
-        let ones = Tensor::ones_like(&extended_mask)?;
-        let inverted = ones.sub(&extended_mask)?;
-        let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
-        let extended_mask = inverted.broadcast_mul(&mask_value)?;
-
-        Ok(Some(extended_mask))
+        make_attention_mask(input_ids, self.cfg.pad_token_id)
     }
 }
 
 impl EmbeddingModel for BertEmbeddingModel {
-    fn forward(&self, input_ids: &Tensor, _flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
+    fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> hanzo_ml::Result<Tensor> {
         tracing::debug!(
             "BertEmbeddingModel forward - input_ids shape: {:?}",
             input_ids.shape()
@@ -457,9 +533,9 @@ impl EmbeddingModel for BertEmbeddingModel {
             None => None,
         };
 
-        let encoder_output = self
-            .encoder
-            .forward(&hidden_states, attention_mask.as_ref())?;
+        let encoder_output =
+            self.encoder
+                .forward(&hidden_states, attention_mask.as_ref(), flash_params)?;
         tracing::debug!(
             "BertEmbeddingModel forward - encoder output shape: {:?}",
             encoder_output.shape()

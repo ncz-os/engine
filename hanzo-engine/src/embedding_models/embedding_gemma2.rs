@@ -627,6 +627,227 @@ mod tests {
         Ok(())
     }
 
+    use crate::{
+        embedding_models::{Normalize, Pooling},
+        pipeline::EmbeddingLoaderType,
+        DeviceMapSetting,
+    };
+    use hanzo_ml::{safetensors, DType};
+    use indicatif::MultiProgress;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use std::str::FromStr;
+
+    fn loading_metadata(device: &Device, num_layers: usize) -> Result<NormalLoadingMetadata> {
+        let mapper = DeviceMapSetting::dummy().into_mapper(
+            num_layers,
+            device,
+            None,
+            std::slice::from_ref(device),
+        )?;
+        Ok(NormalLoadingMetadata {
+            weights: Vec::new(),
+            mapper,
+            loading_isq: false,
+            real_device: device.clone(),
+            multi_progress: Arc::new(MultiProgress::new()),
+            matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
+        })
+    }
+
+    fn write_toy_checkpoint(cfg: &TextConfig, dir: &std::path::Path) -> Result<std::path::PathBuf> {
+        let mut rng = StdRng::seed_from_u64(0x6e22);
+        let mut t = |shape: &[usize]| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let data: Vec<f32> = (0..n).map(|_| rng.random_range(-0.08f32..0.08)).collect();
+            Tensor::from_vec(data, shape, &Device::Cpu)
+        };
+        let one = |n: usize| Tensor::ones((n,), DType::F32, &Device::Cpu);
+        let h = cfg.hidden_size;
+        let i_sz = cfg.intermediate_size;
+        let p = cfg.hidden_size_per_layer_input;
+        let mut ts = std::collections::HashMap::new();
+        ts.insert(
+            "language_model.embed_tokens.weight".to_string(),
+            t(&[cfg.vocab_size, h])?,
+        );
+        ts.insert(
+            "language_model.ple.per_layer_model_projection.weight".to_string(),
+            t(&[cfg.num_hidden_layers * p, h])?,
+        );
+        ts.insert(
+            "language_model.ple.per_layer_projection_norm.weight".to_string(),
+            one(p)?,
+        );
+        ts.insert("language_model.norm.weight".to_string(), one(h)?);
+        ts.insert(
+            "language_model.embedding_projection.weight".to_string(),
+            t(&[cfg.embedding_dim, h])?,
+        );
+        for l in 0..cfg.num_hidden_layers {
+            let shape = cfg.layer_shape(l)?;
+            let q = cfg.num_attention_heads * shape.head_dim;
+            let kv = shape.num_key_value_heads * shape.head_dim;
+            let base = format!("language_model.layers.{l}");
+            ts.insert(format!("{base}.input_layernorm.weight"), one(h)?);
+            ts.insert(format!("{base}.post_attention_layernorm.weight"), one(h)?);
+            ts.insert(format!("{base}.pre_feedforward_layernorm.weight"), one(h)?);
+            ts.insert(format!("{base}.post_feedforward_layernorm.weight"), one(h)?);
+            ts.insert(format!("{base}.layer_scalar"), one(1)?);
+            ts.insert(format!("{base}.self_attn.q_proj.weight"), t(&[q, h])?);
+            ts.insert(format!("{base}.self_attn.k_proj.weight"), t(&[kv, h])?);
+            ts.insert(format!("{base}.self_attn.v_proj.weight"), t(&[kv, h])?);
+            ts.insert(format!("{base}.self_attn.o_proj.weight"), t(&[h, q])?);
+            ts.insert(
+                format!("{base}.self_attn.q_norm.weight"),
+                one(shape.head_dim)?,
+            );
+            ts.insert(
+                format!("{base}.self_attn.k_norm.weight"),
+                one(shape.head_dim)?,
+            );
+            ts.insert(format!("{base}.mlp.gate_proj.weight"), t(&[i_sz, h])?);
+            ts.insert(format!("{base}.mlp.up_proj.weight"), t(&[i_sz, h])?);
+            ts.insert(format!("{base}.mlp.down_proj.weight"), t(&[h, i_sz])?);
+            ts.insert(
+                format!("{base}.ple_block.per_layer_input_gate.weight"),
+                t(&[p, h])?,
+            );
+            ts.insert(
+                format!("{base}.ple_block.per_layer_projection.weight"),
+                t(&[h, p])?,
+            );
+            ts.insert(
+                format!("{base}.ple_block.post_per_layer_input_norm.weight"),
+                one(h)?,
+            );
+        }
+        let path = dir.join("model.safetensors");
+        safetensors::save(&ts, &path)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn zen_embedding_2_registry_dispatch() {
+        for class in ["EmbeddingGemma2Model", "ZenEmbedding2Model"] {
+            assert_eq!(
+                EmbeddingLoaderType::from_causal_lm_name(class).unwrap(),
+                EmbeddingLoaderType::EmbeddingGemma2,
+                "class={class}"
+            );
+        }
+        for alias in [
+            "embeddinggemma2",
+            "embedding-gemma-2",
+            "embedding_gemma2",
+            "zen-embedding-2",
+        ] {
+            assert_eq!(
+                EmbeddingLoaderType::from_str(alias).unwrap(),
+                EmbeddingLoaderType::EmbeddingGemma2,
+                "alias={alias}"
+            );
+        }
+    }
+
+    #[test]
+    fn zen_embedding_2_toy_forward_pool_norm_and_matryoshka() -> Result<()> {
+        let device = Device::Cpu;
+        // Two layers: layer 0 sliding_attention (head_dim=8, kv=2) and layer 1 full_attention
+        // (head_dim=16, kv=1), projecting hidden=16 -> embedding_dim=24.
+        let cfg: EmbeddingGemma2Config = serde_json::from_str(
+            r#"{
+                "architectures": ["EmbeddingGemma2Model"],
+                "model_type": "embedding_gemma2",
+                "text_config": {
+                    "attention_bias": false,
+                    "head_dim": 8,
+                    "hidden_activation": "gelu_pytorch_tanh",
+                    "hidden_size": 16,
+                    "hidden_size_per_layer_input": 16,
+                    "embedding_dim": 24,
+                    "intermediate_size": 32,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "num_attention_heads": 2,
+                    "num_hidden_layers": 2,
+                    "num_key_value_heads": 2,
+                    "per_layer_config": {"01": {"head_dim": 16, "num_key_value_heads": 1}},
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {
+                        "full_attention": {"rope_theta": 1000000.0},
+                        "sliding_attention": {"rope_theta": 10000.0}
+                    },
+                    "sliding_window": 4,
+                    "vocab_size": 32
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = write_toy_checkpoint(&cfg.text_config, dir.path())?;
+        let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
+            vec![path],
+            Vec::new(),
+            Some(DType::F32),
+            &device,
+            vec![None],
+            true,
+            None,
+            |_| true,
+            Arc::new(|_| crate::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+        )?;
+        let model = EmbeddingGemma2::new(
+            &cfg,
+            vb,
+            true,
+            loading_metadata(&device, cfg.text_config.num_hidden_layers)?,
+            AttentionImplementation::Eager,
+        )?;
+
+        // Sentence-transformers v6 layout used by zenlm/zen-embedding-2 (1_Pooling/config.json).
+        let pooling: Pooling = serde_json::from_str(
+            r#"{"embedding_dimension": 24, "pooling_mode": "mean", "include_prompt": true}"#,
+        )
+        .unwrap();
+
+        let ids1 = Tensor::from_vec(vec![2u32, 4, 5, 6, 7, 8], (1, 6), &device)?;
+        let hidden1 = model.forward(&ids1)?;
+        assert_eq!(hidden1.dims3()?, (1, 6, 24));
+        let emb1 = Normalize
+            .forward(&pooling.forward(&hidden1)?)?
+            .squeeze(0)?
+            .to_vec1::<f32>()?;
+        assert_eq!(emb1.len(), 24);
+        assert!(emb1.iter().all(|x| x.is_finite()));
+        let l2: f32 = emb1.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((l2 - 1.0).abs() < 1e-5, "mean+norm must be unit length");
+
+        let ids2 = Tensor::from_vec(vec![2u32, 12, 13, 14, 15, 16], (1, 6), &device)?;
+        let emb2 = Normalize
+            .forward(&pooling.forward(&model.forward(&ids2)?)?)?
+            .squeeze(0)?
+            .to_vec1::<f32>()?;
+        let cos: f32 = emb1.iter().zip(&emb2).map(|(a, b)| a * b).sum();
+        assert!(cos < 0.999, "distinct inputs must differ (cos={cos})");
+
+        // Matryoshka truncation + L2 re-normalization (mirrors 768 -> 512/256/128).
+        for dim in [16usize, 8, 4] {
+            let mut trunc = emb1[..dim].to_vec();
+            let n: f64 = trunc
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                .sqrt();
+            for x in &mut trunc {
+                *x = (f64::from(*x) / n) as f32;
+            }
+            let norm: f32 = trunc.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "dim={dim} norm={norm}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_text_weights_are_the_checkpoints() -> Result<()> {
         // google/embeddinggemma-2's safetensors header (914f7f89): language_model.* holds
