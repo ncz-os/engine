@@ -42,7 +42,8 @@ pub use multimodal_loaders::{
 pub use embedding_loaders::{
     AutoEmbeddingLoader, BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader,
     EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader, EmbeddingModule,
-    EmbeddingModulePaths, EmbeddingModuleType, Qwen3EmbeddingLoader, XLMRobertaLoader,
+    EmbeddingModulePaths, EmbeddingModuleType, NomicBertLoader, Qwen3EmbeddingLoader,
+    XLMRobertaLoader,
 };
 
 pub use animation_loaders::{

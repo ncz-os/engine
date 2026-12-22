@@ -3931,10 +3931,12 @@ name = "hanzo-train"
 version = "1.7.121"
 dependencies = [
  "anyhow",
+ "chrono",
  "hanzo-ml",
  "hanzo-nn",
  "hex",
  "hf-hub",
+ "ml-dsa",
  "rand 0.9.5",
  "safetensors",
  "serde",
