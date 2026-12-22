@@ -235,6 +235,27 @@ fn assert_parity_bytes(json_bytes: &[u8], samples: &[&str]) {
 }
 
 #[test]
+fn model_type_bpe_spelling_loads() {
+    // `Model::from_value` accepts `Bpe` alongside `BPE`; verify a full load and
+    // a direct encode through the `Bpe` spelling.
+    let cfg = synthetic_byte_level_config(
+        json!(null),
+        json!(null),
+        json!(null),
+        json!([]),
+        false,
+        false,
+    );
+    let mut value: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+    assert_eq!(value["model"]["type"], json!("BPE"));
+    value["model"]["type"] = json!("Bpe");
+    let bytes = value.to_string().into_bytes();
+    let tz = Tokenizer::from_bytes(&bytes).expect("Bpe model type loads");
+    let ids = tz.encode("hello world").unwrap();
+    assert!(!ids.is_empty());
+}
+
+#[test]
 fn synthetic_normalizers_parity() {
     let normalizers = [
         json!(null),

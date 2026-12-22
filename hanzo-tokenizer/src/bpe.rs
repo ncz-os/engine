@@ -258,7 +258,7 @@ impl BpeModel {
         let ty = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
             TokenizerError::InvalidConfig("model missing string `type`".to_string())
         })?;
-        if ty != "BPE" {
+        if ty != "BPE" && ty != "Bpe" {
             return Err(TokenizerError::Unsupported(format!(
                 "unsupported model type: {ty}"
             )));
