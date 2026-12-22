@@ -569,21 +569,13 @@ impl PreTokenizer {
             }
             Self::Metaspace { .. } => {
                 let mut next = Vec::with_capacity(pieces.len());
-                let mut first_piece = true;
                 for (piece, base_end, src_len) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
-                    // `prepend_scheme: first` follows the reference tokenizer:
-                    // it applies when this Metaspace step receives the first
-                    // piece of the pre-tokenized sequence (split index 0),
-                    // independent of where that piece starts in the original
-                    // input.
-                    let piece_is_first = first_piece;
-                    first_piece = false;
                     // src_len tracks how many original input bytes the piece
                     // covers. Keep it unchanged across Metaspace rewriting so
                     // downstream steps never see a zeroed span.
                     let piece_src_len = src_len.min(base_end.max(piece.len()));
-                    for part in metaspace_pieces(self, &piece, base_start, piece_is_first) {
+                    for part in metaspace_pieces(self, &piece, base_start) {
                         let end = part.end.min(base_end);
                         next.push((Cow::Owned(part.text), end, piece_src_len));
                     }
@@ -665,7 +657,6 @@ fn metaspace_pieces(
     pt: &PreTokenizer,
     slice: &str,
     base_start: usize,
-    is_first_piece: bool,
 ) -> Vec<MetaspacePiece> {
     let PreTokenizer::Metaspace {
         replacement,
@@ -694,7 +685,7 @@ fn metaspace_pieces(
     }
     let prepend = match prepend_scheme {
         MetaspacePrependScheme::Always => true,
-        MetaspacePrependScheme::First => is_first_piece,
+        MetaspacePrependScheme::First => base_start == 0,
         MetaspacePrependScheme::Never => false,
     };
     if prepend && mapped.first().map(|(c, _, _)| *c) != Some(*replacement) {
@@ -2097,24 +2088,6 @@ mod tests {
         let pieces = pt.pre_tokenize_general("a b");
         let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
         assert_eq!(actual, vec!["a", "_b"], "got {actual:?}");
-    }
-
-    #[test]
-    fn metaspace_first_follows_piece_index_not_byte_offset() {
-        // Sequence[Split(" ", Removed), Metaspace(first)] over " hello world":
-        // the first surviving piece "hello" starts at byte 1 of the original
-        // input, but it IS pre-tokenized split index 0, so it must be prepended.
-        let pt = json!({
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"String": " "}, "behavior": "Removed"},
-                {"type": "Metaspace", "replacement": "_", "prepend_scheme": "first"}
-            ]
-        });
-        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
-        let pieces = pt.pre_tokenize_general(" hello world");
-        let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
-        assert_eq!(actual, vec!["_hello", "world"], "got {actual:?}");
     }
 
     #[test]

@@ -1518,3 +1518,36 @@ fn prompt_cache_matches_encode_without_byte_level() {
         );
     }
 }
+
+#[test]
+fn metaspace_first_parity_with_leading_delimiter() {
+    // `prepend_scheme: first` applies to the piece that starts at offset 0 of
+    // the input, so a removed leading delimiter means nothing is prepended.
+    let cfg = json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"String": " "}, "behavior": "Removed", "invert": false},
+            {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first", "split": true}
+        ]},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "vocab": [
+                ["<unk>", 0.0], ["hello", -1.0], ["world", -1.0],
+                ["\u{2581}hello", -1.0], ["\u{2581}world", -1.0]
+            ]
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let hf = tokenizers::Tokenizer::from_bytes(&cfg).expect("hf load");
+    let hz = Tokenizer::from_bytes(&cfg).expect("hz load");
+    for text in ["hello world", " hello world", "  hello"] {
+        let want = hf.encode(text, false).unwrap().get_ids().to_vec();
+        assert_eq!(hz.encode(text).unwrap(), want, "{text:?}");
+    }
+}
