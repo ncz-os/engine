@@ -1075,6 +1075,8 @@ pub struct EmbeddingData {
     pub object: &'static str,
     pub embedding: EmbeddingVector,
     pub index: usize,
+    /// Numerics fingerprint of the vector space produced for this item.
+    pub numerics: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1082,6 +1084,8 @@ pub struct EmbeddingResponse {
     pub object: &'static str,
     pub data: Vec<EmbeddingData>,
     pub model: String,
+    /// Numerics fingerprint of the vector space produced by the model/executor.
+    pub numerics: String,
     pub usage: EmbeddingUsage,
 }
 

@@ -457,6 +457,8 @@ pub enum Response {
         embeddings: Vec<f32>,
         prompt_tokens: usize,
         total_tokens: usize,
+        /// Numerics fingerprint of the vector space produced by the model/executor.
+        numerics: String,
     },
     /// Progress event emitted by the agentic loop during tool execution.
     AgenticToolCallProgress {
@@ -510,6 +512,7 @@ pub enum ResponseOk {
         embeddings: Vec<f32>,
         prompt_tokens: usize,
         total_tokens: usize,
+        numerics: String,
     },
     // Agentic tool progress
     AgenticToolCallProgress {
@@ -609,10 +612,12 @@ impl Response {
                 embeddings,
                 prompt_tokens,
                 total_tokens,
+                numerics,
             } => Ok(ResponseOk::Embeddings {
                 embeddings,
                 prompt_tokens,
                 total_tokens,
+                numerics,
             }),
             Self::AgenticToolCallProgress {
                 round,

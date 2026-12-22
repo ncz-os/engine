@@ -37,6 +37,7 @@ struct EmbeddingWithUsage {
     embedding: Vec<f32>,
     prompt_tokens: usize,
     total_tokens: usize,
+    numerics: String,
 }
 
 impl IntoResponse for EmbeddingResponder {
@@ -125,11 +126,13 @@ pub async fn embeddings(
     let mut data = Vec::with_capacity(results.len());
     let mut total_prompt_tokens: usize = 0;
     let mut total_tokens: usize = 0;
+    let mut numerics: Option<String> = None;
     for (index, result) in results.into_iter().enumerate() {
         let EmbeddingWithUsage {
             embedding,
             prompt_tokens,
             total_tokens: item_total_tokens,
+            numerics: item_numerics,
         } = match result {
             Ok(item) => item,
             Err(e) => {
@@ -137,6 +140,9 @@ pub async fn embeddings(
                 return failed(e);
             }
         };
+        if let Err(e) = reconcile_numerics(&mut numerics, &item_numerics) {
+            return validation_error(e);
+        }
         let embedding = match oairequest.dimensions {
             Some(dimensions) => match matryoshka(embedding, dimensions) {
                 Ok(embedding) => embedding,
@@ -153,6 +159,7 @@ pub async fn embeddings(
             object: "embedding",
             embedding,
             index,
+            numerics: item_numerics,
         });
         total_prompt_tokens = total_prompt_tokens.saturating_add(prompt_tokens);
         total_tokens = total_tokens.saturating_add(item_total_tokens);
@@ -167,6 +174,7 @@ pub async fn embeddings(
         object: "list",
         data,
         model: oairequest.model,
+        numerics: numerics.unwrap_or_else(|| "unknown".to_string()),
         usage,
     };
 
@@ -368,10 +376,12 @@ async fn process_embedding_response(
                 embeddings,
                 prompt_tokens,
                 total_tokens,
+                numerics,
             } => Ok(EmbeddingWithUsage {
                 embedding: embeddings,
                 prompt_tokens,
                 total_tokens,
+                numerics,
             }),
             Response::ValidationError(e) => Err(Refused(e.to_string()).into()),
             Response::InternalError(e) => Err(anyhow!(e)),
@@ -416,6 +426,24 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Reconcile the numerics class of one embedding item with the batch's class so far.
+///
+/// Vectors from different numerics classes must never be mixed in one response, so a
+/// batch that spans two classes is refused with a validation error naming both.
+fn reconcile_numerics(current: &mut Option<String>, item_numerics: &str) -> Result<()> {
+    match current {
+        Some(existing) if existing != item_numerics => {
+            anyhow::bail!(
+                "embedding batch spans numerics classes ({existing} and {item_numerics}); split the request by model"
+            );
+        }
+        _ => {
+            *current = Some(item_numerics.to_string());
+            Ok(())
+        }
+    }
+}
 
 fn failed(err: AnyhowError) -> EmbeddingResponder {
     if err.downcast_ref::<Refused>().is_some() {
@@ -466,9 +494,49 @@ fn saturating_to_u32(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{failed, matryoshka, Refused};
+    use super::{failed, matryoshka, reconcile_numerics, Refused};
     use anyhow::anyhow;
     use axum::{http::StatusCode, response::IntoResponse};
+
+    #[test]
+    fn numerics_mismatch_is_refused_and_matching_batches_pass() {
+        let mut class: Option<String> = None;
+        reconcile_numerics(&mut class, "cix-zhouyi-v3-w8a8").unwrap();
+        assert_eq!(class.as_deref(), Some("cix-zhouyi-v3-w8a8"));
+        // A second item in the same class is accepted.
+        reconcile_numerics(&mut class, "cix-zhouyi-v3-w8a8").unwrap();
+        // A different class is refused and names both classes.
+        let err = reconcile_numerics(&mut class, "fp32")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("cix-zhouyi-v3-w8a8"));
+        assert!(err.contains("fp32"));
+    }
+
+    #[test]
+    fn response_and_item_serialize_the_numerics_field() {
+        use crate::openai::{EmbeddingData, EmbeddingResponse, EmbeddingUsage, EmbeddingVector};
+
+        let response = EmbeddingResponse {
+            object: "list",
+            data: vec![EmbeddingData {
+                object: "embedding",
+                embedding: EmbeddingVector::Float(vec![0.6, 0.8]),
+                index: 0,
+                numerics: "cix-zhouyi-v3-w8a8".to_string(),
+            }],
+            model: "npu-embed".to_string(),
+            numerics: "cix-zhouyi-v3-w8a8".to_string(),
+            usage: EmbeddingUsage {
+                prompt_tokens: 2,
+                total_tokens: 2,
+            },
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["numerics"], "cix-zhouyi-v3-w8a8");
+        assert_eq!(value["data"][0]["numerics"], "cix-zhouyi-v3-w8a8");
+    }
 
     #[test]
     fn an_engine_refusal_is_a_422_and_a_fault_a_500() {

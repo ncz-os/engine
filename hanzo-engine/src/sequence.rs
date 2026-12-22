@@ -2508,6 +2508,7 @@ impl SequenceGroup {
                     embeddings,
                     prompt_tokens,
                     total_tokens,
+                    numerics: crate::response::SYSTEM_FINGERPRINT.to_string(),
                 })
                 .await?;
         }

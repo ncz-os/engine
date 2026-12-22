@@ -67,6 +67,7 @@ futures.workspace = true
 pyo3 = { workspace = true, optional = true }
 indicatif.workspace = true
 async-trait.workspace = true
+libloading = { version = "0.8", optional = true }
 toml.workspace = true
 strum.workspace = true
 image.workspace = true
@@ -136,6 +137,7 @@ objc2-metal = { workspace = true, optional = true }
 hanzo-metal-kernels = { workspace = true, optional = true }
 
 [features]
+cix-npu = ["dep:libloading"]
 # Compile-strip trace!/debug! from release binaries (true zero-cost noop in prod).
 # OFF by default so trace!/debug! stay runtime-gated — near-free when RUST_LOG is
 # unset, and available in *release* builds for debug-in-release (needed for big
