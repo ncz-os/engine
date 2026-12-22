@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::npu::cix::CixZhouyiExecutor;
 use crate::npu::executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 use crate::npu::manifest::Manifest;
+#[cfg(feature = "openvino-npu")]
+use crate::npu::openvino::OpenVinoExecutor;
 use crate::npu::response::NpuEmbeddingResponse;
 use crate::npu::utils::{cosine_similarity, l2_normalize_batch, masked_mean_pool};
 use anyhow::Result;
@@ -39,6 +41,12 @@ fn executor_ctor(kind: &str) -> Result<Option<Box<dyn GraphExecutor>>> {
         #[cfg(not(feature = "cix-npu"))]
         "cix-zhouyi" => Err(anyhow::anyhow!(
             "executor `cix-zhouyi` requires the `cix-npu` cargo feature; rebuild hanzo-engine with --features cix-npu"
+        )),
+        #[cfg(feature = "openvino-npu")]
+        "openvino" => Ok(Some(Box::new(OpenVinoExecutor::new()))),
+        #[cfg(not(feature = "openvino-npu"))]
+        "openvino" => Err(anyhow::anyhow!(
+            "executor `openvino` requires the `openvino-npu` cargo feature; rebuild hanzo-engine with --features openvino-npu"
         )),
         #[cfg(test)]
         "mock" => Ok(Some(Box::new(

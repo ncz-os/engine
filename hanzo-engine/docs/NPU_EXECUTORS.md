@@ -73,7 +73,13 @@ Implement `GraphExecutor` behind a cargo feature:
 6. Add an `#[ignore]` hardware test documented here.
 7. Register the executor kind string in `hanzo-engine/src/npu/model.rs:create_executor`.
 
-Future targets: Intel OpenVINO, AMD XDNA, Qualcomm Hexagon, Apple ANE.
+## OpenVINO (Intel NPU, iGPU, CPU)
+
+Build with `--features openvino-npu`; the OpenVINO C library is found at run time (`LD_LIBRARY_PATH` or `OPENVINO_INSTALL_DIR`).
+Export a graph with `scripts/export_openvino_embedding.py MODEL.onnx TOKENIZER.json OUT_DIR --seq 128`.
+One model directory holds one fixed shape; `HANZO_NPU_OV_DEVICE` selects the device (default `NPU`).
+
+Future targets: AMD XDNA, Qualcomm Hexagon, Apple ANE.
 
 ## Numerics Fingerprint Rule
 

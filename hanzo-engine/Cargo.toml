@@ -130,6 +130,7 @@ hanzo-sandbox.workspace = true
 statrs.workspace = true
 openai-harmony = "0.0.8"
 ash = { version = "0.38", optional = true }
+openvino = { version = "0.11", features = ["runtime-linking"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 objc = { workspace = true, optional = true }
@@ -138,6 +139,7 @@ hanzo-metal-kernels = { workspace = true, optional = true }
 
 [features]
 cix-npu = ["dep:libloading"]
+openvino-npu = ["dep:openvino"]
 # Compile-strip trace!/debug! from release binaries (true zero-cost noop in prod).
 # OFF by default so trace!/debug! stay runtime-gated — near-free when RUST_LOG is
 # unset, and available in *release* builds for debug-in-release (needed for big
