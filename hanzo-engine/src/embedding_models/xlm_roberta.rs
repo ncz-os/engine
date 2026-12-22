@@ -255,6 +255,10 @@ impl XLMRobertaEmbeddingModel {
 }
 
 impl EmbeddingModel for XLMRobertaEmbeddingModel {
+    fn batch_pad_token(&self) -> Option<u32> {
+        u32::try_from(self.cfg.pad_token_id).ok()
+    }
+
     fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> Result<Tensor> {
         let hidden_states = self.embeddings.forward(input_ids, None)?;
         let attention_mask = match make_attention_mask(input_ids, Some(self.cfg.pad_token_id))? {
