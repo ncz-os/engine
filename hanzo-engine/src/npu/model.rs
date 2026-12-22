@@ -124,6 +124,20 @@ fn take_pooled_rows(
     Ok(pooled)
 }
 
+/// A row without tokens would pool to a zero vector.
+fn reject_empty_rows(encoded: &NpuEncodedBatch) -> Result<()> {
+    if (encoded.seq == 0 && encoded.batch > 0)
+        || encoded
+            .attention_mask
+            .chunks(encoded.seq.max(1))
+            .take(encoded.batch)
+            .any(|row| row.iter().all(|&m| m == 0))
+    {
+        anyhow::bail!("input has no tokens");
+    }
+    Ok(())
+}
+
 /// Drop the padding columns no row uses, so bucket selection sees the real length.
 fn trim_to_longest(encoded: NpuEncodedBatch) -> NpuEncodedBatch {
     let seq = encoded.seq.max(1);
@@ -456,7 +470,7 @@ impl NpuEmbeddingModel {
                 encoded.attention_mask.len()
             );
         }
-        self.reject_unusable(encoded)?;
+        reject_empty_rows(encoded)?;
         let bucket = self.select_bucket(encoded.batch, encoded.seq)?;
         let (padded_ids, padded_mask) = self.pad_to_bucket(
             &encoded.input_ids,
@@ -511,17 +525,7 @@ impl NpuEmbeddingModel {
     }
 
     /// A vector of a cut-off input looks valid, so over-long text is an error here.
-    fn reject_unusable(&self, encoded: &NpuEncodedBatch) -> Result<()> {
-        // A row without tokens would pool to a zero vector.
-        if (encoded.seq == 0 && encoded.batch > 0)
-            || encoded
-                .attention_mask
-                .chunks(encoded.seq.max(1))
-                .take(encoded.batch)
-                .any(|row| row.iter().all(|&m| m == 0))
-        {
-            anyhow::bail!("input has no tokens");
-        }
+    fn reject_truncated(&self, encoded: &NpuEncodedBatch) -> Result<()> {
         if encoded.truncated {
             anyhow::bail!(
                 "input is longer than the model's {} tokens",
@@ -533,12 +537,14 @@ impl NpuEmbeddingModel {
 
     pub fn embed_sentence(&self, sentence: &str) -> Result<Vec<f32>> {
         let encoded = self.encode(&[sentence], self.manifest.max_seq_len)?;
+        self.reject_truncated(&encoded)?;
         let encoded = trim_to_longest(encoded);
         self.embed_encoded(&encoded)
     }
 
     pub fn embed_sentences(&self, sentences: &[&str]) -> Result<Vec<Vec<f32>>> {
         let encoded = self.encode(sentences, self.manifest.max_seq_len)?;
+        self.reject_truncated(&encoded)?;
         let encoded = trim_to_longest(encoded);
         let flat = self.embed_encoded(&encoded)?;
         let need = sentences
