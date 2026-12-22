@@ -200,8 +200,8 @@ __global__ void qsa_sparse_prefill_hd256_kernel(
     const T *__restrict__ v = reinterpret_cast<const T *>(v_void);
     const uint8_t *__restrict__ k_u8 = reinterpret_cast<const uint8_t *>(k_void);
     const uint8_t *__restrict__ v_u8 = reinterpret_cast<const uint8_t *>(v_void);
-    __shared__ alignas(16) T k_sh[TILE_TOKS][HD_PAD];
-    __shared__ alignas(16) T v_sh[TILE_TOKS][HD_PAD];
+    alignas(16) __shared__ T k_sh[TILE_TOKS][HD_PAD];
+    alignas(16) __shared__ T v_sh[TILE_TOKS][HD_PAD];
     __shared__ uint32_t tok_ids[TILE_TOKS];
     __shared__ uint32_t sh_phys_blk[TILE_TOKS];
     __shared__ uint32_t sh_blk_off[TILE_TOKS];

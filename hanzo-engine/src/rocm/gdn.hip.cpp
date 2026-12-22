@@ -125,8 +125,8 @@ __global__ __launch_bounds__(256) void gdn_wy_prepare_16_128_kernel(
 
     float *rec = scratch + (static_cast<size_t>(bh) * num_chunks + ch) * REC_FLOATS;
 
-    __shared__ alignas(16) float sm_q[CHUNK][QK_STRIDE];
-    __shared__ alignas(16) float sm_k[CHUNK][QK_STRIDE];
+    alignas(16) __shared__ float sm_q[CHUNK][QK_STRIDE];
+    alignas(16) __shared__ float sm_k[CHUNK][QK_STRIDE];
     __shared__ float sm_G[CHUNK];
     __shared__ float sm_beta[CHUNK];
     __shared__ float sm_A[CHUNK][CHUNK + 1];
@@ -329,10 +329,10 @@ __global__ __launch_bounds__(128) void gdn_wy_scan_16_128_kernel(
         s[r].w = state_bh[static_cast<size_t>(k0 + 3) * DIM + v_col];
     }
 
-    __shared__ alignas(16) float sm_q[CHUNK][QK_STRIDE];
-    __shared__ alignas(16) float sm_k[CHUNK][QK_STRIDE];
-    __shared__ alignas(16) float sm_v[CHUNK][V_STRIDE];
-    __shared__ alignas(16) float sm_u[CHUNK][V_STRIDE];
+    alignas(16) __shared__ float sm_q[CHUNK][QK_STRIDE];
+    alignas(16) __shared__ float sm_k[CHUNK][QK_STRIDE];
+    alignas(16) __shared__ float sm_v[CHUNK][V_STRIDE];
+    alignas(16) __shared__ float sm_u[CHUNK][V_STRIDE];
     __shared__ float sm_tb[CHUNK][CHUNK + 1];
     __shared__ float sm_d[CHUNK][CHUNK + 1];
     __shared__ float sm_gates[36];
