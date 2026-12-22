@@ -216,7 +216,19 @@ pub(crate) enum PreTokenizer {
     },
     SplitFast(ScannerKind),
     SplitGeneric(GenericSplit),
+    Metaspace {
+        replacement: char,
+        prepend_scheme: MetaspacePrependScheme,
+        split: bool,
+    },
     Sequence(Vec<PreTokenizer>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetaspacePrependScheme {
+    Always,
+    First,
+    Never,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +255,15 @@ enum PreTokenizerConfig {
     },
     Sequence {
         pretokenizers: Vec<Value>,
+    },
+    Metaspace {
+        replacement: char,
+        #[serde(default)]
+        add_prefix_space: Option<bool>,
+        #[serde(default)]
+        prepend_scheme: Option<String>,
+        #[serde(default)]
+        split: Option<bool>,
     },
 }
 
@@ -272,7 +293,7 @@ impl PreTokenizer {
         })?;
 
         match ty {
-            "Digits" | "ByteLevel" | "Split" | "Sequence" => {}
+            "Digits" | "ByteLevel" | "Split" | "Sequence" | "Metaspace" => {}
             other => {
                 return Err(TokenizerError::Unsupported(format!(
                     "unsupported pre_tokenizer type: {other}"
@@ -329,6 +350,50 @@ impl PreTokenizer {
                     _ => Ok(Self::Sequence(flat)),
                 }
             }
+            PreTokenizerConfig::Metaspace {
+                replacement,
+                add_prefix_space,
+                prepend_scheme,
+                split,
+            } => {
+                let mut scheme = match prepend_scheme.as_deref() {
+                    None => MetaspacePrependScheme::Always,
+                    Some("always") => MetaspacePrependScheme::Always,
+                    Some("first") => MetaspacePrependScheme::First,
+                    Some("never") => MetaspacePrependScheme::Never,
+                    Some(other) => {
+                        return Err(TokenizerError::InvalidConfig(format!(
+                            "invalid Metaspace prepend_scheme: {other}"
+                        )));
+                    }
+                };
+                // Legacy field: `add_prefix_space: false` means "never prepend".
+                // The reference rejects it when a conflicting scheme is explicit.
+                if add_prefix_space == Some(false) {
+                    if scheme != MetaspacePrependScheme::Never
+                        && prepend_scheme.as_deref().is_some()
+                    {
+                        return Err(TokenizerError::InvalidConfig(
+                            "Metaspace add_prefix_space does not match declared prepend_scheme"
+                                .to_string(),
+                        ));
+                    }
+                    scheme = MetaspacePrependScheme::Never;
+                }
+                Ok(Self::Metaspace {
+                    replacement,
+                    prepend_scheme: scheme,
+                    split: split.unwrap_or(true),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn has_metaspace(&self) -> bool {
+        match self {
+            Self::Metaspace { .. } => true,
+            Self::Sequence(items) => items.iter().any(Self::has_metaspace),
+            _ => false,
         }
     }
 
@@ -351,9 +416,15 @@ impl PreTokenizer {
                 ) {
                     return false;
                 }
-                items[..items.len() - 1]
-                    .iter()
-                    .all(|pt| !matches!(pt, Self::ByteLevel { .. }))
+                // The fast path hands the prefix's slices straight to
+                // `encode_byte_level_piece`, which maps raw bytes through the
+                // GPT-2 alphabet. A step in the prefix that rewrites text
+                // (Metaspace) or is itself byte-level would not be modelled by
+                // that mapping, so those pipelines stay on the general path.
+                items[..items.len() - 1].iter().all(|pt| {
+                    !matches!(pt, Self::ByteLevel { .. } | Self::Metaspace { .. })
+                        && is_pure_split_step(pt)
+                })
             }
             _ => false,
         }
@@ -402,7 +473,8 @@ impl PreTokenizer {
         if input.is_empty() {
             return Vec::new();
         }
-        let mut pieces: Vec<(Cow<'_, str>, usize)> = vec![(Cow::Borrowed(input), input.len())];
+        let mut pieces: Vec<(Cow<'_, str>, usize)> =
+            vec![(Cow::Borrowed(input), input.len())];
         self.apply_general(&mut pieces);
         pieces
             .into_iter()
@@ -417,7 +489,7 @@ impl PreTokenizer {
             Self::Digits { individual } => {
                 let mut next = Vec::with_capacity(pieces.len());
                 for (piece, base_end) in pieces.drain(..) {
-                    let base_start = base_end - piece.len();
+                    let base_start = base_end.saturating_sub(piece.len());
                     split_digits(&piece, *individual, |sub, end| {
                         next.push((Cow::Owned(sub.to_owned()), base_start + end));
                     });
@@ -427,7 +499,7 @@ impl PreTokenizer {
             Self::SplitFast(kind) => {
                 let mut next = Vec::with_capacity(pieces.len());
                 for (piece, base_end) in pieces.drain(..) {
-                    let base_start = base_end - piece.len();
+                    let base_start = base_end.saturating_sub(piece.len());
                     match piece {
                         Cow::Borrowed(s) => {
                             scan_fast(*kind, s, |sub, end| {
@@ -446,7 +518,7 @@ impl PreTokenizer {
             Self::SplitGeneric(gen) => {
                 let mut next = Vec::with_capacity(pieces.len());
                 for (piece, base_end) in pieces.drain(..) {
-                    let base_start = base_end - piece.len();
+                    let base_start = base_end.saturating_sub(piece.len());
                     match piece {
                         Cow::Borrowed(s) => {
                             gen.split(s, |sub, end| {
@@ -468,7 +540,7 @@ impl PreTokenizer {
             } => {
                 let mut next = Vec::with_capacity(pieces.len());
                 for (piece, base_end) in pieces.drain(..) {
-                    let base_start = base_end - piece.len();
+                    let base_start = base_end.saturating_sub(piece.len());
                     let prefixed: Cow<'_, str> =
                         if *add_prefix_space && !piece.is_empty() && !piece.starts_with(' ') {
                             let mut s = String::with_capacity(piece.len() + 1);
@@ -495,6 +567,17 @@ impl PreTokenizer {
                 }
                 *pieces = next;
             }
+            Self::Metaspace { .. } => {
+                let mut next = Vec::with_capacity(pieces.len());
+                for (piece, base_end) in pieces.drain(..) {
+                    let base_start = base_end.saturating_sub(piece.len());
+                    for part in metaspace_pieces(self, &piece, base_start) {
+                        let end = part.end.min(base_end);
+                        next.push((Cow::Owned(part.text), end));
+                    }
+                }
+                *pieces = next;
+            }
             Self::Sequence(items) => {
                 for step in items {
                     step.apply_general(pieces);
@@ -502,6 +585,18 @@ impl PreTokenizer {
             }
         }
     }
+}
+
+/// Step kinds that the slice walker can apply while keeping borrowed input
+/// slices: they split `slice` and never rewrite its characters.
+fn is_pure_split_step(pt: &PreTokenizer) -> bool {
+    matches!(
+        pt,
+        PreTokenizer::None
+            | PreTokenizer::Digits { .. }
+            | PreTokenizer::SplitFast(_)
+            | PreTokenizer::SplitGeneric(_)
+    )
 }
 
 fn run_chain_slices<'a, F>(chain: &[PreTokenizer], slice: &'a str, base_start: usize, emit: &mut F)
@@ -537,6 +632,115 @@ where
         }
         _ => {}
     }
+}
+
+/// One piece produced by a Metaspace step: the mapped text plus the byte range
+/// of the caller's input that produced it.
+struct MetaspacePiece {
+    text: String,
+    /// Byte offset just past the part of the caller's input this piece covers.
+    end: usize,
+}
+
+/// Apply a Metaspace step to `slice`, returning the mapped pieces together with
+/// the input offset where each one ends.
+///
+/// The mapping is tracked per character so that offsets stay in the caller's
+/// coordinate system: the replacement we prepend maps to no input bytes at all
+/// (it is zero-width), and each `' '` we rewrite maps onto the single input
+/// byte it replaced.
+fn metaspace_pieces(
+    pt: &PreTokenizer,
+    slice: &str,
+    base_start: usize,
+) -> Vec<MetaspacePiece> {
+    let PreTokenizer::Metaspace {
+        replacement,
+        prepend_scheme,
+        split,
+    } = pt
+    else {
+        return Vec::new();
+    };
+    if slice.is_empty() {
+        return Vec::new();
+    }
+
+    // Map every `' '` onto the replacement character first, then decide
+    // whether to seed the piece with one more — the reference checks
+    // `starts_with(replacement)` on the *replaced* text.
+    let mut mapped: Vec<(char, usize, usize)> = Vec::with_capacity(slice.len() + 1);
+    for (idx, ch) in slice.char_indices() {
+        let start = base_start + idx;
+        let end = start + ch.len_utf8();
+        if ch == ' ' {
+            mapped.push((*replacement, start, end));
+        } else {
+            mapped.push((ch, start, end));
+        }
+    }
+    let prepend = match prepend_scheme {
+        MetaspacePrependScheme::Always => true,
+        MetaspacePrependScheme::First => base_start == 0,
+        MetaspacePrependScheme::Never => false,
+    };
+    if prepend && mapped.first().map(|(c, _, _)| *c) != Some(*replacement) {
+        // Zero-width: maps the empty input range at the piece's start.
+        mapped.insert(0, (*replacement, base_start, base_start));
+    }
+
+    if !*split {
+        let text: String = mapped.iter().map(|(c, _, _)| *c).collect();
+        let end = mapped.last().map(|(_, _, e)| *e).unwrap_or(base_start);
+        return vec![MetaspacePiece { text, end }];
+    }
+
+    // Split on `replacement` with `MergedWithNext` semantics, matching the
+    // reference `split(replacement, MergedWithNext)`: a delimiter attaches to
+    // the text that follows it, so only the *last* delimiter of a run joins the
+    // next piece while earlier ones stand alone. A run with no following text
+    // yields one piece per delimiter.
+    let mut out: Vec<MetaspacePiece> = Vec::with_capacity(4);
+    let mut idx = 0usize;
+    while idx < mapped.len() {
+        if mapped[idx].0 == *replacement {
+            // Collect the whole run of consecutive delimiters.
+            let run_start = idx;
+            while idx < mapped.len() && mapped[idx].0 == *replacement {
+                idx += 1;
+            }
+            let run_len = idx - run_start;
+            for k in 0..run_len {
+                if k + 1 == run_len && idx < mapped.len() {
+                    // The final delimiter merges with the text that follows.
+                    let mut text = String::from(*replacement);
+                    let mut end = mapped[run_start + k].2;
+                    while idx < mapped.len() && mapped[idx].0 != *replacement {
+                        text.push(mapped[idx].0);
+                        end = mapped[idx].2;
+                        idx += 1;
+                    }
+                    out.push(MetaspacePiece { text, end });
+                } else {
+                    out.push(MetaspacePiece {
+                        text: replacement.to_string(),
+                        end: mapped[run_start + k].2,
+                    });
+                }
+            }
+        } else {
+            // Plain text up to the next delimiter run.
+            let mut end = mapped[idx].2;
+            let mut text = String::new();
+            while idx < mapped.len() && mapped[idx].0 != *replacement {
+                text.push(mapped[idx].0);
+                end = mapped[idx].2;
+                idx += 1;
+            }
+            out.push(MetaspacePiece { text, end });
+        }
+    }
+    out
 }
 
 impl GenericSplit {
@@ -1807,5 +2011,92 @@ where
         };
         emit(&text[pos..chosen], chosen);
         pos = chosen;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metaspace_replacement_always_and_split() {
+        let pt = json!({"type": "Metaspace", "replacement": "▁"});
+        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
+        let pieces = pt.pre_tokenize_general("hello world");
+        let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(actual, vec!["▁hello", "▁world"], "got {actual:?}");
+    }
+
+    #[test]
+    fn metaspace_split_false() {
+        let pt = json!({"type": "Metaspace", "replacement": "▁", "split": false});
+        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
+        let pieces = pt.pre_tokenize_general("a b");
+        let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(actual, vec!["▁a▁b"], "got {actual:?}");
+    }
+
+    #[test]
+    fn metaspace_prepend_first() {
+        let pt = json!({"type": "Metaspace", "replacement": "_", "prepend_scheme": "first"});
+        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
+        let pieces = pt.pre_tokenize_general("a b c");
+        let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(actual, vec!["_a", "_b", "_c"], "got {actual:?}");
+    }
+
+    #[test]
+    fn metaspace_prepend_never() {
+        let pt = json!({"type": "Metaspace", "replacement": "_", "prepend_scheme": "never"});
+        let pt = PreTokenizer::from_value(Some(&pt)).unwrap();
+        let pieces = pt.pre_tokenize_general("a b");
+        let actual: Vec<String> = pieces.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(actual, vec!["a", "_b"], "got {actual:?}");
+    }
+
+    #[test]
+    fn metaspace_legacy_add_prefix_space_true() {
+        let pt = json!({"type": "Metaspace", "replacement": "▁", "add_prefix_space": true});
+        assert!(matches!(
+            PreTokenizer::from_value(Some(&pt)),
+            Ok(PreTokenizer::Metaspace {
+                prepend_scheme: MetaspacePrependScheme::Always,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn metaspace_legacy_add_prefix_space_false_is_never() {
+        let pt = json!({
+            "type": "Metaspace",
+            "replacement": "▁",
+            "add_prefix_space": false
+        });
+        assert!(matches!(
+            PreTokenizer::from_value(Some(&pt)),
+            Ok(PreTokenizer::Metaspace {
+                prepend_scheme: MetaspacePrependScheme::Never,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn metaspace_conflicting_add_prefix_space_and_scheme_rejected() {
+        let pt = json!({
+            "type": "Metaspace",
+            "replacement": "▁",
+            "add_prefix_space": false,
+            "prepend_scheme": "always"
+        });
+        assert!(PreTokenizer::from_value(Some(&pt)).is_err());
+    }
+
+    #[test]
+    fn metaspace_invalid_scheme_errors() {
+        let pt = json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "sideways"});
+        assert!(PreTokenizer::from_value(Some(&pt)).is_err());
     }
 }
