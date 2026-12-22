@@ -503,6 +503,7 @@ mod tests {
     const LOOSE_TOL: f32 = 1e-4;
     const TIGHT_TOL: f32 = 1e-5;
     const REPEAT_TOL: f32 = 1e-6;
+    const DISTINCT_COS_MAX: f32 = 0.999;
     const CHECKPOINT_SEED: u64 = 0x2026_1218;
     const WEIGHT_INIT_RANGE: std::ops::Range<f32> = -0.08..0.08;
 
@@ -855,7 +856,10 @@ mod tests {
             (cos(&e1, &e1b)? - 1.0).abs() < TIGHT_TOL,
             "identical inputs must cosine to 1"
         );
-        assert!(cos(&e1, &e2)? < 0.999, "distinct inputs must differ");
+        assert!(
+            cos(&e1, &e2)? < DISTINCT_COS_MAX,
+            "distinct inputs must differ"
+        );
         Ok(())
     }
 
