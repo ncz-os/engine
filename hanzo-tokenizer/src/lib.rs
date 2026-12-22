@@ -10,6 +10,7 @@ pub mod normalizer;
 pub mod pre_tokenizer;
 pub mod prompt_cache;
 mod unicode_lut;
+pub mod unigram;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,6 +29,7 @@ use crate::bpe::BpeModel;
 use crate::normalizer::Normalizer;
 use crate::pre_tokenizer::PreTokenizer;
 pub use crate::prompt_cache::{PromptCacheStats, PromptTokenCache};
+use crate::unigram::UnigramModel;
 
 pub(crate) type EncodedWithCheckpoints = (Vec<u32>, Vec<(usize, usize)>);
 
@@ -71,13 +73,57 @@ pub struct Tokenizer {
     inner: Arc<TokenizerInner>,
 }
 
+/// Token model backends supported by [`Tokenizer`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Model {
+    Bpe(BpeModel),
+    Unigram(UnigramModel),
+}
+
+impl Model {
+    pub(crate) fn from_value(value: &Value) -> Result<Self, TokenizerError> {
+        match value.get("type").and_then(Value::as_str) {
+            // tokenizer.json spells it `BPE`; `Bpe` is what hand-written configs use.
+            Some("BPE") | Some("Bpe") => Ok(Self::Bpe(BpeModel::from_value(value)?)),
+            Some("Unigram") => Ok(Self::Unigram(UnigramModel::from_value(value)?)),
+            other => Err(TokenizerError::Unsupported(format!(
+                "unsupported model type: {}",
+                other.unwrap_or("null")
+            ))),
+        }
+    }
+
+    pub(crate) fn encode_piece(
+        &self,
+        piece: &str,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
+        match self {
+            Self::Bpe(m) => m.encode_piece(piece, out),
+            Self::Unigram(m) => m.encode_piece(piece, out),
+        }
+    }
+
+    pub(crate) fn encode_byte_level_piece(
+        &self,
+        piece: &str,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
+        match self {
+            Self::Bpe(m) => m.encode_byte_level_piece(piece, out),
+            Self::Unigram(m) => m.encode_byte_level_piece(piece, out),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TokenizerInner {
     id: u64,
     added_vocab: AddedVocabulary,
     normalizer: Normalizer,
     pre_tokenizer: PreTokenizer,
-    bpe: BpeModel,
+    model: Model,
     post_processor: PostProcessor,
     fast_byte_level: bool,
     supports_checkpoints: bool,
@@ -127,12 +173,16 @@ impl Tokenizer {
         let model_val = obj.get("model").ok_or_else(|| {
             TokenizerError::InvalidConfig("tokenizer.json missing `model` object".to_string())
         })?;
-        let bpe = BpeModel::from_value(model_val)?;
+        let model = Model::from_value(model_val)?;
         let post_processor = PostProcessor::from_value(obj.get("post_processor"))?;
         let added_vocab = AddedVocabulary::from_value(obj.get("added_tokens"), &normalizer)?;
 
-        let fast_byte_level = pre_tokenizer.is_pure_byte_level_no_prefix();
+        // The byte-level walker keeps no source offsets, so Metaspace takes the general path.
+        let fast_byte_level =
+            pre_tokenizer.is_pure_byte_level_no_prefix() && !pre_tokenizer.has_metaspace();
+        // Unigram may fuse unknown text across a newline, so only BPE resumes there.
         let supports_checkpoints = fast_byte_level
+            && matches!(model, Model::Bpe(_))
             && normalizer.is_boundary_safe_for_newline()
             && pre_tokenizer.is_boundary_safe_for_newline()
             && added_vocab.is_newline_checkpoint_safe();
@@ -144,7 +194,7 @@ impl Tokenizer {
                 added_vocab,
                 normalizer,
                 pre_tokenizer,
-                bpe,
+                model,
                 post_processor,
                 fast_byte_level,
                 supports_checkpoints,
@@ -176,14 +226,14 @@ impl Tokenizer {
 
         if !text.is_empty() {
             if !self.inner.added_vocab.has_non_normalized() {
-                self.encode_raw_slice(text, &mut out)?;
+                self.encode_raw_slice(text, true, &mut out)?;
             } else {
                 let stage1 = self.inner.added_vocab.split_non_normalized(text);
                 for seg in stage1 {
                     match seg {
                         AddedSplit::Token(id) => out.push(id),
                         AddedSplit::Raw(start, end) => {
-                            self.encode_raw_slice(&text[start..end], &mut out)?;
+                            self.encode_raw_slice(&text[start..end], start == 0, &mut out)?;
                         }
                     }
                 }
@@ -293,7 +343,13 @@ impl Tokenizer {
         Ok((out, checkpoints))
     }
 
-    fn encode_raw_slice(&self, raw: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+    // `at_start` is true when `raw` begins at byte 0 of the caller's text.
+    fn encode_raw_slice(
+        &self,
+        raw: &str,
+        at_start: bool,
+        out: &mut Vec<u32>,
+    ) -> Result<(), TokenizerError> {
         if raw.is_empty() {
             return Ok(());
         }
@@ -303,7 +359,7 @@ impl Tokenizer {
         }
 
         if !self.inner.added_vocab.has_normalized() {
-            return self.encode_normalized_segment(&norm, out);
+            return self.encode_normalized_segment(&norm, at_start, out);
         }
 
         let stage2 = self.inner.added_vocab.split_normalized(&norm);
@@ -311,7 +367,7 @@ impl Tokenizer {
             match seg {
                 AddedSplit::Token(id) => out.push(id),
                 AddedSplit::Raw(start, end) => {
-                    self.encode_normalized_segment(&norm[start..end], out)?;
+                    self.encode_normalized_segment(&norm[start..end], at_start && start == 0, out)?;
                 }
             }
         }
@@ -321,6 +377,7 @@ impl Tokenizer {
     fn encode_normalized_segment(
         &self,
         segment: &str,
+        at_start: bool,
         out: &mut Vec<u32>,
     ) -> Result<(), TokenizerError> {
         if segment.is_empty() {
@@ -337,7 +394,7 @@ impl Tokenizer {
                     return self.encode_byte_level_slices_parallel(&slices, out);
                 }
                 for piece in slices {
-                    self.inner.bpe.encode_byte_level_piece(piece, out)?;
+                    self.inner.model.encode_byte_level_piece(piece, out)?;
                 }
                 return Ok(());
             }
@@ -347,7 +404,7 @@ impl Tokenizer {
                 .pre_tokenizer
                 .split_for_byte_level(segment, |piece, _| {
                     if err.is_none() {
-                        if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                        if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                             err = Some(e);
                         }
                     }
@@ -358,14 +415,17 @@ impl Tokenizer {
             return Ok(());
         }
 
-        let pieces = self.inner.pre_tokenizer.pre_tokenize_general(segment);
+        let pieces = self
+            .inner
+            .pre_tokenizer
+            .pre_tokenize_general(segment, at_start);
         if pieces.len() >= PARALLEL_MIN_PIECES && rayon::current_num_threads() > 1 {
             let chunk_results: Vec<Result<Vec<u32>, TokenizerError>> = pieces
                 .par_chunks(PARALLEL_CHUNK_PIECES)
                 .map(|chunk| {
                     let mut local = Vec::with_capacity(chunk.len() * 2);
                     for (piece, _) in chunk {
-                        self.inner.bpe.encode_piece(piece, &mut local)?;
+                        self.inner.model.encode_piece(piece, &mut local)?;
                     }
                     Ok(local)
                 })
@@ -377,7 +437,7 @@ impl Tokenizer {
         }
 
         for (piece, _) in pieces {
-            self.inner.bpe.encode_piece(&piece, out)?;
+            self.inner.model.encode_piece(&piece, out)?;
         }
         Ok(())
     }
@@ -392,7 +452,9 @@ impl Tokenizer {
             .map(|chunk| {
                 let mut local = Vec::with_capacity(chunk.len() * 2);
                 for piece in chunk {
-                    self.inner.bpe.encode_byte_level_piece(piece, &mut local)?;
+                    self.inner
+                        .model
+                        .encode_byte_level_piece(piece, &mut local)?;
                 }
                 Ok(local)
             })
@@ -417,6 +479,10 @@ impl Tokenizer {
         if raw_slice.is_empty() {
             return Ok(());
         }
+        // Newline checkpoints exist only for byte-level pipelines.
+        if !self.inner.fast_byte_level {
+            return self.encode_raw_slice(raw_slice, base_byte_offset + raw_base == 0, out);
+        }
 
         let is_exact_bytes = self.inner.normalizer.is_noop() || raw_slice.is_ascii();
         let norm = self.inner.normalizer.normalize(raw_slice);
@@ -440,7 +506,7 @@ impl Tokenizer {
                     if err.is_some() {
                         return;
                     }
-                    if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                    if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                         err = Some(e);
                         return;
                     }
@@ -489,7 +555,7 @@ impl Tokenizer {
                             if err.is_some() {
                                 return;
                             }
-                            if let Err(e) = self.inner.bpe.encode_byte_level_piece(piece, out) {
+                            if let Err(e) = self.inner.model.encode_byte_level_piece(piece, out) {
                                 err = Some(e);
                                 return;
                             }

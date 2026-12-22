@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use base64::Engine;
 use regex::{NoExpand, Regex};
 use serde::Deserialize;
 use serde_json::Value;
+use spm_precompiled::Precompiled;
 use unicode_normalization_alignments::UnicodeNormalization;
 
 use crate::TokenizerError;
@@ -19,10 +22,21 @@ pub(crate) enum Normalizer {
     Nfkd,
     Lowercase,
     Prepend(String),
-    Strip { left: bool, right: bool },
-    ReplaceString { pattern: String, content: String },
-    ReplaceRegex { regex: Regex, content: String },
+    Strip {
+        left: bool,
+        right: bool,
+    },
+    ReplaceString {
+        pattern: String,
+        content: String,
+    },
+    ReplaceRegex {
+        regex: Regex,
+        content: String,
+    },
     Sequence(Vec<Normalizer>),
+    /// SentencePiece `precompiled_charsmap`, used by XLM-R and BGE-M3.
+    Precompiled(Arc<Precompiled>),
 }
 
 #[derive(Deserialize)]
@@ -53,6 +67,9 @@ enum NormalizerConfig {
     Sequence {
         normalizers: Vec<Value>,
     },
+    Precompiled {
+        precompiled_charsmap: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -78,7 +95,7 @@ impl Normalizer {
 
         match ty {
             "NFC" | "NFKC" | "NFD" | "NFKD" | "Lowercase" | "Prepend" | "Strip" | "Replace"
-            | "Sequence" => {}
+            | "Sequence" | "Precompiled" => {}
             other => {
                 return Err(TokenizerError::Unsupported(format!(
                     "unsupported normalizer type: {other}"
@@ -134,6 +151,22 @@ impl Normalizer {
                     Ok(Self::ReplaceRegex { regex, content })
                 }
             },
+            NormalizerConfig::Precompiled {
+                precompiled_charsmap,
+            } => {
+                let Some(encoded) = precompiled_charsmap.filter(|s| !s.is_empty()) else {
+                    return Ok(Self::None);
+                };
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|e| {
+                        TokenizerError::InvalidConfig(format!("invalid precompiled_charsmap: {e}"))
+                    })?;
+                let map = Precompiled::from(&bytes).map_err(|e| {
+                    TokenizerError::InvalidConfig(format!("invalid precompiled_charsmap: {e}"))
+                })?;
+                Ok(Self::Precompiled(Arc::new(map)))
+            }
             NormalizerConfig::Sequence { normalizers } => {
                 let mut flat = Vec::new();
                 for child in normalizers {
@@ -162,6 +195,7 @@ impl Normalizer {
         match self {
             Self::None | Self::Nfc | Self::Nfkc | Self::Nfd | Self::Nfkd | Self::Lowercase => true,
             Self::Prepend(_)
+            | Self::Precompiled(_)
             | Self::Strip { .. }
             | Self::ReplaceString { .. }
             | Self::ReplaceRegex { .. } => false,
@@ -172,6 +206,7 @@ impl Normalizer {
     pub(crate) fn normalize<'a>(&self, input: &'a str) -> Cow<'a, str> {
         match self {
             Self::None => Cow::Borrowed(input),
+            Self::Precompiled(map) => Cow::Owned(map.normalize_string(input)),
             Self::Nfc => {
                 if input.is_ascii() {
                     Cow::Borrowed(input)
@@ -271,4 +306,47 @@ pub(crate) fn contains_unsupported_regex_feature(pattern: &str) -> bool {
         || pattern.contains("(?!")
         || pattern.contains("(?<=")
         || pattern.contains("(?<!")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precompiled_without_a_charsmap_is_a_noop() {
+        let value = serde_json::json!({"type": "Precompiled", "precompiled_charsmap": null});
+        assert!(Normalizer::from_value(Some(&value)).unwrap().is_noop());
+    }
+
+    #[test]
+    fn precompiled_rejects_a_bad_charsmap() {
+        for bad in ["not base64!", "AAAA"] {
+            let value = serde_json::json!({"type": "Precompiled", "precompiled_charsmap": bad});
+            assert!(Normalizer::from_value(Some(&value)).is_err(), "{bad}");
+        }
+    }
+
+    /// Needs `HANZO_TOKENIZER_JSON` and `HANZO_TOKENIZER_REF` (JSON lines of `text`, `token_ids`).
+    #[test]
+    #[ignore]
+    fn token_ids_match_reference() {
+        let tokenizer =
+            crate::Tokenizer::from_file(std::env::var("HANZO_TOKENIZER_JSON").unwrap()).unwrap();
+        let rows = std::fs::read_to_string(std::env::var("HANZO_TOKENIZER_REF").unwrap()).unwrap();
+        let (mut checked, mut wrong) = (0, Vec::new());
+        for (i, line) in rows.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["truncated"].as_bool() == Some(true) {
+                continue;
+            }
+            let want: Vec<u32> = serde_json::from_value(row["token_ids"].clone()).unwrap();
+            let got = tokenizer.encode(row["text"].as_str().unwrap()).unwrap();
+            checked += 1;
+            if got != want {
+                wrong.push(i);
+            }
+        }
+        println!("token ids: {checked} checked, {} differ", wrong.len());
+        assert!(wrong.is_empty() && checked > 0, "rows differ: {wrong:?}");
+    }
 }
