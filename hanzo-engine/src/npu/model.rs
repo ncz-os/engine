@@ -124,6 +124,36 @@ fn take_pooled_rows(
     Ok(pooled)
 }
 
+/// Drop the padding columns no row uses, so bucket selection sees the real length.
+fn trim_to_longest(encoded: NpuEncodedBatch) -> NpuEncodedBatch {
+    let seq = encoded.seq.max(1);
+    let longest = encoded
+        .attention_mask
+        .chunks(seq)
+        .filter_map(|row| row.iter().rposition(|&m| m != 0))
+        .max()
+        .map_or(seq, |last| last + 1);
+    if longest >= seq {
+        return encoded;
+    }
+    NpuEncodedBatch {
+        input_ids: encoded
+            .input_ids
+            .chunks(seq)
+            .flat_map(|row| &row[..longest])
+            .copied()
+            .collect(),
+        attention_mask: encoded
+            .attention_mask
+            .chunks(seq)
+            .flat_map(|row| &row[..longest])
+            .copied()
+            .collect(),
+        seq: longest,
+        ..encoded
+    }
+}
+
 /// Build an [`NpuEmbeddingModel`] from a model directory manifest.
 ///
 /// Flow: parse manifest, create and probe executor (fail clearly on probe failure, never
@@ -452,6 +482,19 @@ impl NpuEmbeddingModel {
                 self.manifest.hidden_dim,
             )?
         } else {
+            // A pooled output is shorter than this and must not be averaged as token states.
+            let states = bucket
+                .batch
+                .checked_mul(bucket.seq)
+                .and_then(|n| n.checked_mul(self.manifest.hidden_dim));
+            if Some(hidden.len()) != states {
+                anyhow::bail!(
+                    "graph returned {} values, not per-token states for batch={} seq={}; set `pooling = \"graph\"` for a pooled graph",
+                    hidden.len(),
+                    bucket.batch,
+                    bucket.seq
+                );
+            }
             masked_mean_pool(
                 &hidden,
                 encoded.batch,
@@ -488,12 +531,14 @@ impl NpuEmbeddingModel {
     pub fn embed_sentence(&self, sentence: &str) -> Result<Vec<f32>> {
         let encoded = self.encode(&[sentence], self.manifest.max_seq_len)?;
         self.reject_unusable(&encoded)?;
+        let encoded = trim_to_longest(encoded);
         self.embed_encoded(&encoded)
     }
 
     pub fn embed_sentences(&self, sentences: &[&str]) -> Result<Vec<Vec<f32>>> {
         let encoded = self.encode(sentences, self.manifest.max_seq_len)?;
         self.reject_unusable(&encoded)?;
+        let encoded = trim_to_longest(encoded);
         let flat = self.embed_encoded(&encoded)?;
         let need = sentences
             .len()
@@ -949,6 +994,20 @@ file_name = "graph_2_16.cix"
         let widest = model.manifest.graphs.iter().map(|g| g.batch).max().unwrap();
         let rows = vec!["a"; widest + 1];
         assert!(model.encode(&rows, 8).is_err());
+    }
+
+    #[test]
+    fn trim_keeps_only_columns_some_row_uses() {
+        let trimmed = trim_to_longest(NpuEncodedBatch {
+            input_ids: vec![1, 2, 0, 0, 3, 0, 0, 0],
+            attention_mask: vec![1, 1, 0, 0, 1, 0, 0, 0],
+            batch: 2,
+            seq: 4,
+            truncated: false,
+        });
+        assert_eq!(trimmed.seq, 2);
+        assert_eq!(trimmed.input_ids, [1, 2, 3, 0]);
+        assert_eq!(trimmed.attention_mask, [1, 1, 1, 0]);
     }
 
     #[test]
