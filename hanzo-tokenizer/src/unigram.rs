@@ -160,34 +160,26 @@ impl UnigramModel {
         if piece.is_empty() {
             return Ok(());
         }
-        if self.byte_fallback {
-            self.encode_with_byte_fallback(piece.as_bytes(), out)?;
-            return Ok(());
-        }
         let ids = self.viterbi(piece.as_bytes())?;
         out.extend_from_slice(&ids);
         Ok(())
     }
 
-    /// ByteLevel pieces arrive pre-mapped from the GPT-2 byte alphabet; decode
-    /// back to raw UTF-8 bytes and run the standard path.
+    /// Encode a raw pre-tokenized UTF-8 slice as a ByteLevel piece: each raw
+    /// byte is mapped through the GPT-2 byte alphabet and the mapped piece is
+    /// then tokenized, mirroring the BPE implementation and the reference
+    /// ByteLevel pre-tokenizer. The alphabet is a total bijection over bytes,
+    /// so every input character has a byte-level form and no piece is rejected.
     pub(crate) fn encode_byte_level_piece(
         &self,
         piece: &str,
         out: &mut Vec<u32>,
     ) -> Result<(), TokenizerError> {
-        self.encode_piece(piece, out)
-    }
-
-    /// Byte fallback: run the same best-path DP, but every single byte may also
-    /// be covered by its `<0xNN>` fallback token, exactly as HF's byte_fallback
-    /// unigram does.
-    fn encode_with_byte_fallback(
-        &self,
-        bytes: &[u8],
-        out: &mut Vec<u32>,
-    ) -> Result<(), TokenizerError> {
-        let ids = self.viterbi_with_fallback(bytes)?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        let mapped = crate::bpe::encode_byte_level_string(piece.as_bytes());
+        let ids = self.viterbi(mapped.as_bytes())?;
         out.extend_from_slice(&ids);
         Ok(())
     }
@@ -241,95 +233,101 @@ impl UnigramModel {
             }
             start += mblen;
         }
-        self.backtrack(&best, n)
+        self.backtrack(&best, n, bytes)
     }
 
-    /// Viterbi with byte fallback: identical to [`Self::viterbi`] but every
-    /// position may also step forward by one byte using its `<0xNN>` token.
-    fn viterbi_with_fallback(&self, bytes: &[u8]) -> Result<Vec<u32>, TokenizerError> {
-        let n = bytes.len();
-        let mut best: Vec<(f64, u32, usize)> = vec![(f64::NEG_INFINITY, 0, 0); n + 1];
-        best[0] = (0.0, 0, 0);
-        let mut start = 0usize;
-        while start < n {
-            let base_score = best[start].0;
-            let mblen = utf8_char_len(&bytes[start..]);
-            let mut has_single_node = false;
-            let mut node: &Trie = &self.trie;
-            let mut end = start + 1;
-            while end <= n {
-                let Some(&b) = bytes.get(end - 1) else { break };
-                node = match node.children.get(&b) {
-                    Some(child) => child,
-                    None => break,
-                };
-                if let Some(id) = node.id {
-                    let cand = base_score + self.vocab[id as usize].1;
-                    if !best[end].0.is_finite() || cand > best[end].0 {
-                        best[end] = (cand, id, end - start);
-                    }
-                    if end - start == mblen {
-                        has_single_node = true;
-                    }
-                }
-                end += 1;
-            }
-            let Some(bid) = self
-                .byte_fallback_ids
-                .get(bytes[start] as usize)
-                .copied()
-                .flatten()
-            else {
-                return Err(TokenizerError::MissingVocabToken(format!(
-                    "byte fallback token <0x{:02X}> missing",
-                    bytes[start]
-                )));
-            };
-            if !has_single_node {
-                if let Some(unk) = self.unk_id {
-                    let cand = self.unk_score + base_score;
-                    if !best[start + mblen].0.is_finite() || cand > best[start + mblen].0 {
-                        best[start + mblen] = (cand, unk, mblen);
-                    }
-                }
-            }
-            // Byte fallback candidate for this byte.
-            let cand = base_score + self.vocab[bid as usize].1;
-            if !best[start + 1].0.is_finite() || cand > best[start + 1].0 {
-                best[start + 1] = (cand, bid, 1);
-            }
-            start += mblen;
-        }
-        self.backtrack(&best, n)
-    }
-
-    fn backtrack(&self, best: &[(f64, u32, usize)], n: usize) -> Result<Vec<u32>, TokenizerError> {
+    fn backtrack(
+        &self,
+        best: &[(f64, u32, usize)],
+        n: usize,
+        bytes: &[u8],
+    ) -> Result<Vec<u32>, TokenizerError> {
         if !best[n].0.is_finite() {
             return Err(TokenizerError::MissingVocabToken(
                 "Unigram piece not in vocab and `unk_id` is missing".to_string(),
             ));
         }
-        let mut ids = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
+        let mut lengths: Vec<usize> = Vec::new();
         let mut end = n;
         while end > 0 {
             let (_, id, len) = best[end];
             ids.push(id);
+            lengths.push(len);
             end -= len;
         }
         ids.reverse();
-        // Unigram fuses consecutive unknowns into a single unk id, matching
-        // the reference model's `fuse_unk` default.
+        lengths.reverse();
+
+        // Consecutive unknowns fuse into one piece, matching the reference
+        // model's `fuse_unk` default.
         if let Some(unk) = self.unk_id {
-            let mut fused: Vec<u32> = Vec::with_capacity(ids.len());
-            for id in ids {
-                if id == unk && fused.last() == Some(&unk) {
+            let mut fused_ids: Vec<u32> = Vec::with_capacity(ids.len());
+            let mut fused_lengths: Vec<usize> = Vec::with_capacity(ids.len());
+            for (id, len) in ids.into_iter().zip(lengths) {
+                if id == unk && fused_ids.last() == Some(&unk) {
+                    if let Some(last) = fused_lengths.last_mut() {
+                        *last += len;
+                    }
                     continue;
                 }
-                fused.push(id);
+                fused_ids.push(id);
+                fused_lengths.push(len);
             }
-            return Ok(fused);
+            return self.apply_byte_fallback(&fused_ids, &fused_lengths, bytes);
         }
-        Ok(ids)
+        self.apply_byte_fallback(&ids, &lengths, bytes)
+    }
+
+    /// The reference model breaks every piece that is not a vocabulary token
+    /// into its `<0xNN>` byte tokens *after* the best path has been chosen: the
+    /// piece is re-emitted byte by byte, and only when one of those byte
+    /// tokens is missing does the whole piece collapse onto `unk_id`. A byte
+    /// with no `<0xNN>` entry is therefore never an error by itself, and an
+    /// unknown multi-byte character comes out as its individual byte tokens.
+    fn apply_byte_fallback(
+        &self,
+        ids: &[u32],
+        lengths: &[usize],
+        bytes: &[u8],
+    ) -> Result<Vec<u32>, TokenizerError> {
+        if !self.byte_fallback {
+            return Ok(ids.to_vec());
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(ids.len() * 2);
+        let mut offset = 0usize;
+        for (&id, &len) in ids.iter().zip(lengths) {
+            let start = offset;
+            let end = offset + len;
+            offset = end;
+            if Some(id) != self.unk_id {
+                out.push(id);
+                continue;
+            }
+            // An unknown piece: re-encode it one byte at a time.
+            let mut fallback: Vec<u32> = Vec::with_capacity(len);
+            let mut covered = true;
+            for &b in &bytes[start..end] {
+                match self.byte_fallback_ids[b as usize] {
+                    Some(bid) => fallback.push(bid),
+                    None => {
+                        covered = false;
+                        break;
+                    }
+                }
+            }
+            if covered {
+                out.extend_from_slice(&fallback);
+            } else {
+                let unk = self.unk_id.ok_or_else(|| {
+                    TokenizerError::MissingVocabToken(
+                        "Unigram piece not in vocab and `unk_id` is missing".to_string(),
+                    )
+                })?;
+                out.push(unk);
+            }
+        }
+        Ok(out)
     }
 }
 

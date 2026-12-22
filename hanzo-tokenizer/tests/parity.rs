@@ -1162,3 +1162,227 @@ fn synthetic_unigram_metaspace_precompiled_parity() {
         ],
     );
 }
+
+// ---------------------------------------------------------------------------
+// Differential tests for the Unigram model and the Metaspace pre-tokenizer.
+// Each test builds a synthetic config and compares ids against the reference
+// `tokenizers` crate; the reference is the oracle for every behavior below.
+// ---------------------------------------------------------------------------
+
+/// Unigram vocab with `<unk>` at id 2 and no `<0xNN>` entries at all.
+fn unigram_vocab_no_byte_tokens(byte_fallback: bool) -> Vec<(String, f64)> {
+    let mut vocab: Vec<(String, f64)> = vec![
+        ("<bos>".to_string(), 0.0),
+        ("<eos>".to_string(), 0.0),
+        ("<unk>".to_string(), 0.0),
+    ];
+    for (tok, score) in [
+        ("▁hello", -0.5),
+        ("▁world", -0.6),
+        ("▁", -1.0),
+        ("hello", -0.9),
+        ("world", -1.0),
+        ("h", -2.0),
+        ("e", -2.0),
+        ("l", -2.0),
+        ("o", -2.0),
+        ("w", -2.0),
+        ("r", -2.0),
+        ("d", -2.0),
+        ("é", -1.2),
+        ("▁é", -1.1),
+        ("🚀", -1.2),
+        ("▁🚀", -1.1),
+        ("你", -1.2),
+        ("▁你", -1.1),
+        ("<0x61>", -3.0),
+    ] {
+        vocab.push((tok.to_string(), score));
+    }
+    let _ = byte_fallback;
+    vocab
+}
+
+fn unigram_config_from_vocab(
+    vocab: &[(String, f64)],
+    pre_tokenizer: serde_json::Value,
+    unk_id: Option<u32>,
+    byte_fallback: bool,
+) -> Vec<u8> {
+    let entries: Vec<serde_json::Value> = vocab
+        .iter()
+        .map(|(tok, score)| json!([tok, score]))
+        .collect();
+    serde_json::to_vec(&json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": pre_tokenizer,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "Unigram",
+            "unk_id": unk_id,
+            "byte_fallback": byte_fallback,
+            "vocab": entries,
+        }
+    }))
+    .unwrap()
+}
+
+/// A vocab holding only a handful of `<0xNN>` entries (and no full byte table).
+fn unigram_vocab_partial_byte_tokens() -> Vec<(String, f64)> {
+    let mut vocab = unigram_vocab_no_byte_tokens(true);
+    for b in [0xC3u8, 0xA9, 0xE4, 0xBD, 0xA0] {
+        vocab.push((format!("<0x{b:02X}>"), -3.0));
+    }
+    vocab
+}
+
+#[test]
+fn synthetic_unigram_byte_fallback_multibyte_parity() {
+    // Byte fallback must break an unknown multi-byte character into its
+    // `<0xNN>` pieces, exactly like the reference `byte_fallback`.
+    let pre = json!(null);
+    let cfg = unigram_config_from_vocab(&synthetic_unigram_vocab(true), pre.clone(), Some(2), true);
+    assert_parity_bytes(
+        &cfg,
+        &[
+            "héllo",
+            "héllo wörld",
+            "🚀",
+            "café 🚀 你好",
+            "aé b🚀 c你",
+            "\u{7f}\u{80}\u{9f}",
+        ],
+    );
+}
+
+#[test]
+fn synthetic_unigram_partial_byte_fallback_parity() {
+    // A vocab whose `<0xNN>` tokens are incomplete: a missing byte candidate
+    // must simply not be offered (never a hard error), matching the reference.
+    let pre = json!(null);
+    let cfg = unigram_config_from_vocab(&unigram_vocab_partial_byte_tokens(), pre, Some(2), true);
+    assert_parity_bytes(
+        &cfg,
+        &["é", "🚀", "aé", "héllo", "🚀 é", "你", "\u{7f}", "é🚀你"],
+    );
+}
+
+#[test]
+fn synthetic_unigram_byte_level_pre_tokenizer_parity() {
+    // The Unigram model must apply the byte-level alphabet for ByteLevel
+    // pieces the same way the reference pipeline does: the fast ByteLevel
+    // path and the general path have to agree.
+    //
+    // A bare ByteLevel pre-tokenizer (no Sequence wrapper) is the shortest
+    // shape that reaches the byte-level piece path.
+    let bare = json!({
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": false,
+        "use_regex": false
+    });
+    let cfg =
+        unigram_config_from_vocab(&synthetic_unigram_vocab(true), bare.clone(), Some(2), true);
+    assert_parity_bytes(&cfg, &["hello world", "héllo wörld", "🚀 你好", "abc abc"]);
+
+    // The same pieces under a Sequence that ends in the same ByteLevel step
+    // and whose prefix is a Split: the ids must not depend on whether the
+    // ByteLevel step was wrapped in a Sequence.
+    let split = json!({"type": "Split", "pattern": {"String": " "}, "behavior": "Isolated", "invert": false});
+    let cfg_split = unigram_config_from_vocab(
+        &synthetic_unigram_vocab(true),
+        json!({"type": "Sequence", "pretokenizers": [split, bare]}),
+        Some(2),
+        true,
+    );
+    // `Split` keeps the delimiters as pieces, so only the non-space text is
+    // byte-level-mappable; the reference rejects the same inputs for the same
+    // reason, so compare the pieces that do round-trip.
+    for sample in ["hello world", "héllo wörld", "🚀 你好"] {
+        let hf = tokenizers::Tokenizer::from_bytes(&cfg_split).expect("hf load");
+        let hz = Tokenizer::from_bytes(&cfg_split).expect("hz load");
+        let hz_res = hz.encode(sample);
+        let hf_res = hf.encode(sample, true).map(|e| e.get_ids().to_vec());
+        match (hz_res, hf_res) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "mismatch for {sample:?}"),
+            (Err(_), Err(_)) => {}
+            (hz_res, hf_res) => panic!(
+                "one side accepted {sample:?}: hz={:?} hf={:?}",
+                hz_res.is_ok(),
+                hf_res.is_ok()
+            ),
+        }
+    }
+}
+
+#[test]
+fn synthetic_split_metaspace_byte_level_parity() {
+    // A Sequence whose Metaspace step is not first: the Metaspace rewrite and
+    // every later split must still run.
+    let pre = json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {"type": "Split", "pattern": {"String": " "}, "behavior": "Removed", "invert": false},
+            {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        ]
+    });
+    let cfg = synthetic_byte_level_config(json!(null), pre, json!(null), json!([]), false, true);
+    assert_parity_bytes(
+        &cfg,
+        &[
+            "hello world",
+            " hello  world! ",
+            "a b c",
+            "one two three",
+            "hello\nworld",
+        ],
+    );
+}
+
+#[test]
+fn synthetic_metaspace_nonfirst_unigram_parity() {
+    let pre = json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "[a-z]+"}, "behavior": "Isolated", "invert": false},
+            {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}
+        ]
+    });
+    let cfg = unigram_config_from_vocab(&synthetic_unigram_vocab(false), pre, Some(2), false);
+    assert_parity_bytes(&cfg, &["hello world", "abc 123", "a b"]);
+}
+
+#[test]
+fn probe_metaspace_first_vs_nonfirst() {
+    let mk_pre = |items: serde_json::Value| json!({"type": "Sequence", "pretokenizers": items});
+    let meta =
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true});
+    let split_removed = json!({"type": "Split", "pattern": {"String": " "}, "behavior": "Removed", "invert": false});
+    let split_isolated = json!({"type": "Split", "pattern": {"String": " "}, "behavior": "Isolated", "invert": false});
+    let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
+    let configs = [
+        (
+            "split+meta+bl",
+            mk_pre(json!([split_removed, meta.clone(), byte_level.clone()])),
+        ),
+        ("meta", mk_pre(json!([meta.clone()]))),
+    ];
+    let _ = split_isolated;
+    for (name, pre) in configs {
+        let cfg =
+            synthetic_byte_level_config(json!(null), pre, json!(null), json!([]), false, true);
+        let hf = tokenizers::Tokenizer::from_bytes(&cfg).expect("hf load");
+        let hz = Tokenizer::from_bytes(&cfg).expect("hz load");
+        for s in ["hello world", " hello world ", "a b"] {
+            let a = hz.encode(s).unwrap();
+            let b = hf.encode(s, true).unwrap().get_ids().to_vec();
+            println!("{name:22} {s:18} hz={a:?} hf={b:?} eq={}", a == b);
+        }
+    }
+}

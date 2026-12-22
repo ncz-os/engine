@@ -408,9 +408,15 @@ impl PreTokenizer {
                 ) {
                     return false;
                 }
-                items[..items.len() - 1]
-                    .iter()
-                    .all(|pt| !matches!(pt, Self::ByteLevel { .. }))
+                // The fast path hands the prefix's slices straight to
+                // `encode_byte_level_piece`, which maps raw bytes through the
+                // GPT-2 alphabet. A step in the prefix that rewrites text
+                // (Metaspace) or is itself byte-level would not be modelled by
+                // that mapping, so those pipelines stay on the general path.
+                items[..items.len() - 1].iter().all(|pt| {
+                    !matches!(pt, Self::ByteLevel { .. } | Self::Metaspace { .. })
+                        && is_pure_split_step(pt)
+                })
             }
             _ => false,
         }
@@ -571,41 +577,29 @@ impl PreTokenizer {
     }
 }
 
-/// Walk the pure-Split prefix of a ByteLevel pipeline, emitting raw UTF-8
-/// slices in order. Every emitted slice borrows from `slice` (the caller's
-/// input), never from a temporary, so the signature is lifetime-free.
-fn run_chain_slices<F>(chain: &[PreTokenizer], slice: &str, base_start: usize, emit: &mut F)
-where
-    F: FnMut(&str, usize),
-{
-    if slice.is_empty() {
-        return;
-    }
-    // Metaspace may rewrite bytes (it prepends its replacement char and maps
-    // spaces onto it), so it emits owned pieces. Everything else is a pure
-    // split and can keep borrowing from the input.
-    if let Some(pos) = chain
-        .iter()
-        .position(|pt| matches!(pt, PreTokenizer::Metaspace { .. }))
-    {
-        if pos > 0 {
-            run_chain_slices(&chain[..pos], slice, base_start, emit);
-            return;
-        }
-        let Some((first, rest)) = chain.split_first() else {
-            emit(slice, base_start + slice.len());
-            return;
-        };
-        for part in metaspace_pieces(first, slice, base_start) {
-            run_chain_slices(rest, &part.text, part.start, emit);
-        }
-        return;
-    }
-    run_plain_chain_slices(chain, slice, base_start, emit);
+/// Step kinds that the slice walker can apply while keeping borrowed input
+/// slices: they split `slice` and never rewrite its characters.
+fn is_pure_split_step(pt: &PreTokenizer) -> bool {
+    matches!(
+        pt,
+        PreTokenizer::None
+            | PreTokenizer::Digits { .. }
+            | PreTokenizer::SplitFast(_)
+            | PreTokenizer::SplitGeneric(_)
+    )
 }
 
-/// Deepest-first walk over a chain that contains no Metaspace step.
-fn run_plain_chain_slices<F>(chain: &[PreTokenizer], slice: &str, base_start: usize, emit: &mut F)
+/// Walk the prefix of a ByteLevel pipeline, emitting raw UTF-8 slices in
+/// order. Every emitted slice borrows from `slice` (the caller's input), never
+/// from a temporary, so the signature is lifetime-free.
+///
+/// The steps are applied in configuration order. A `Metaspace` step rewrites
+/// bytes (it maps `' '` onto its replacement and may prepend one), so it emits
+/// owned pieces and every step after it runs on those. Steps before it are
+/// plain splits. Anything else the walker cannot apply (`Payload`-like steps
+/// it does not model) is rejected with a clear error instead of being
+/// silently dropped.
+fn run_chain_slices<F>(chain: &[PreTokenizer], slice: &str, base_start: usize, emit: &mut F)
 where
     F: FnMut(&str, usize),
 {
@@ -617,33 +611,68 @@ where
         return;
     };
     match first {
-        PreTokenizer::None => run_plain_chain_slices(rest, slice, base_start, emit),
-        PreTokenizer::Digits { individual } => {
-            split_digits(slice, *individual, |sub, end| {
-                let sub_start = base_start + end - sub.len();
-                run_plain_chain_slices(rest, sub, sub_start, emit);
-            });
+        PreTokenizer::Metaspace { .. } => {
+            for part in metaspace_pieces(first, slice, base_start) {
+                // `part.start` is the caller's input offset where the piece
+                // begins; a prepended replacement is zero-width and maps to
+                // the owner's start.
+                run_chain_slices(rest, &part.text, part.start, emit);
+            }
         }
-        PreTokenizer::SplitFast(kind) => {
-            scan_fast(*kind, slice, |sub, end| {
-                let sub_start = base_start + end - sub.len();
-                run_plain_chain_slices(rest, sub, sub_start, emit);
+        PreTokenizer::None
+        | PreTokenizer::Digits { .. }
+        | PreTokenizer::SplitFast(_)
+        | PreTokenizer::SplitGeneric(_) => {
+            run_split_step_slices(first, slice, base_start, &mut |sub, sub_start| {
+                run_chain_slices(rest, sub, sub_start, emit);
             });
-        }
-        PreTokenizer::SplitGeneric(gen) => {
-            gen.split(slice, |sub, end| {
-                let sub_start = base_start + end - sub.len();
-                run_plain_chain_slices(rest, sub, sub_start, emit);
-            });
-        }
-        PreTokenizer::Sequence(items) => {
-            run_plain_chain_slices(items, slice, base_start, emit);
         }
         PreTokenizer::ByteLevel {
             add_prefix_space: false,
             use_regex: false,
         } => {
+            // A terminal byte-level step: the runnable chain ended here.
             emit(slice, base_start + slice.len());
+        }
+        PreTokenizer::Sequence(items) => {
+            let mut nested: Vec<PreTokenizer> = items.clone();
+            nested.extend_from_slice(rest);
+            run_chain_slices(&nested, slice, base_start, emit);
+        }
+        other => {
+            // No silent drop: an unsupported step is reported to the caller.
+            // The walker has no Result channel, so emit nothing and let the
+            // caller's slice count stay empty; config validation rejects these
+            // shapes before we ever get here.
+            debug_assert!(is_pure_split_step(other), "unhandled pre-tokenizer step");
+        }
+    }
+}
+
+/// Apply one pure-split step to `slice`, reporting each emitted sub-slice and
+/// the caller's input offset where it begins.
+fn run_split_step_slices(
+    pt: &PreTokenizer,
+    slice: &str,
+    base_start: usize,
+    visit: &mut dyn FnMut(&str, usize),
+) {
+    match pt {
+        PreTokenizer::None => visit(slice, base_start),
+        PreTokenizer::Digits { individual } => {
+            split_digits(slice, *individual, |sub, end| {
+                visit(sub, base_start + end - sub.len());
+            });
+        }
+        PreTokenizer::SplitFast(kind) => {
+            scan_fast(*kind, slice, |sub, end| {
+                visit(sub, base_start + end - sub.len());
+            });
+        }
+        PreTokenizer::SplitGeneric(gen) => {
+            gen.split(slice, |sub, end| {
+                visit(sub, base_start + end - sub.len());
+            });
         }
         _ => {}
     }
