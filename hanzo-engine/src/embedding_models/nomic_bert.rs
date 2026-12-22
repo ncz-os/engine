@@ -1,23 +1,4 @@
-//! Nomic-BERT embedding model (`nomic-ai/nomic-embed-text-v1.5`).
-//!
-//! This implements the `NomicBertModel` architecture (custom code upstream in
-//! `nomic-ai/nomic-bert-2048`): a BERT-style bidirectional encoder with rotary position
-//! embeddings on the query/key projections instead of absolute position embeddings, a fused
-//! bias-free `Wqkv` projection, SwiGLU feed-forward blocks, and post-norm residuals
-//! (`prenorm = false`).
-//!
-//! The model returns the full sequence of token states. The sentence-transformers pipeline
-//! applies the `1_Pooling` mean-token pooling and `Normalize` modules from `modules.json` on
-//! top, exactly as for the classic BERT encoder.
-//!
-//! Task prefixes are the caller's responsibility: `nomic-embed-text-v1.5` expects
-//! `"search_query: "` for queries and `"search_document: "` for documents prepended to the
-//! input text before tokenization. This module does not add them.
-//!
-//! Tensor names and the SwiGLU gate/up order follow the upstream reference implementation
-//! `nomic-ai/nomic-bert-2048`, `modeling_hf_nomic_bert.py` (`NomciBertGatedMLP`:
-//! `fc2(fc11(x) * silu(fc12(x)))`, so `fc12` is the gate) and `NomicBertAttention`
-//! (`Wqkv` packs `[query, key, value]` along the output dimension).
+//! Nomic-BERT encoder per nomic-ai/nomic-bert-2048; callers add the search_query/search_document prefixes.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use hanzo_ml::{DType, Device, Module, Result, Tensor, D};
@@ -54,10 +35,10 @@ fn default_activation_function() -> String {
     "swiglu".to_string()
 }
 
-/// Nomic-BERT model configuration. Field names follow the upstream `nomic_bert` config
-/// (`n_embd`, `n_layer`, ...). Published checkpoints also carry BERT-style duplicate fields
-/// (`hidden_size`, `max_position_embeddings`, ...); those are ignored here, and the `nomic_bert`
-/// names are authoritative (e.g. `n_positions` 8192, not `max_position_embeddings` 2048).
+// Finite so BF16 attention scores do not turn into NaN.
+const MASKED_SCORE: f32 = -10000.0;
+
+/// The `nomic_bert` field names are authoritative over the BERT-style duplicates (e.g. `n_positions`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NomicBertConfig {
     #[serde(default = "vocab_size_default")]
@@ -107,8 +88,7 @@ impl NomicBertConfig {
     }
 }
 
-/// Nomic-BERT embeddings: word + token_type, then LayerNorm (`emb_ln`). There are no absolute
-/// position embeddings; position information comes from RoPE in the attention layers.
+/// No absolute position embeddings; RoPE in attention supplies position.
 struct NomicBertEmbeddings {
     word_embeddings: Embedding,
     token_type_embeddings: Embedding,
@@ -162,8 +142,7 @@ impl NomicBertEmbeddings {
     }
 }
 
-/// Nomic-BERT self-attention: fused `Wqkv` projection, RoPE on query/key, scaled dot-product
-/// attention, and the bias-controlled output projection.
+/// Fused `Wqkv`, RoPE on query and key, unchunked attention.
 struct NomicBertSelfAttention {
     wqkv: Linear,
     out_proj: Linear,
@@ -183,8 +162,7 @@ impl NomicBertSelfAttention {
         let head_dim = cfg.head_dim();
         let all_head_size = cfg.n_head * head_dim;
 
-        // Wqkv packs [query, key, value] along the output dimension (3 * hidden). Upstream
-        // `NomicBertAttention` builds both Wqkv and out_proj with `bias=config.qkv_proj_bias`.
+        // `Wqkv` packs [query, key, value]; both projections follow `qkv_proj_bias`.
         let wqkv = linear_b(
             cfg.n_embd,
             3 * all_head_size,
@@ -223,9 +201,7 @@ impl NomicBertSelfAttention {
         let key = self.transpose_for_scores(&qkv[1])?.contiguous()?;
         let value = self.transpose_for_scores(&qkv[2])?.contiguous()?;
 
-        // Rotary embeddings on query and key at positions 0..seq_len. The cos/sin cache holds
-        // rotary_dim/2 columns, so a fractional rotary_emb_fraction rotates only the leading
-        // dimensions and passes the rest through, as in the upstream reference.
+        // The cache holds rotary_dim/2 columns, so later dimensions pass through unrotated.
         let (cos, sin) = self.rotary_emb.get_cos_sin()?;
         let mut cos = cos.narrow(0, 0, seq_len)?;
         let mut sin = sin.narrow(0, 0, seq_len)?;
@@ -236,6 +212,8 @@ impl NomicBertSelfAttention {
         }
         let (query, key) =
             crate::layers::apply_rotary_selected_qk(&query, &key, &cos, &sin, self.is_neox)?;
+        // The CUDA rotary kernel returns a transposed view.
+        let (query, key) = (query.contiguous()?, key.contiguous()?);
 
         // Scaled dot-product attention (bidirectional).
         let key_t = key.transpose(2, 3)?.contiguous()?;
@@ -243,10 +221,11 @@ impl NomicBertSelfAttention {
         let scale = (self.head_dim as f64).sqrt();
         let attention_scores = (attention_scores / scale)?;
 
-        let attention_scores = match attention_mask {
-            Some(mask) => attention_scores.broadcast_add(mask)?,
-            None => attention_scores,
-        };
+        // Reassigned, not shadowed, so the unmasked scores are freed before softmax.
+        let mut attention_scores = attention_scores;
+        if let Some(mask) = attention_mask {
+            attention_scores = attention_scores.broadcast_add(mask)?;
+        }
 
         let attention_probs = hanzo_nn::ops::softmax(&attention_scores, D::Minus1)?;
         let context = attention_probs.matmul(&value)?;
@@ -257,8 +236,7 @@ impl NomicBertSelfAttention {
     }
 }
 
-/// SwiGLU feed-forward: `fc2(fc11(x) * silu(fc12(x)))`. `fc12` is the gate (silu applied to
-/// it), `fc11` the up projection; see `NomciBertGatedMLP` in the upstream reference.
+/// `fc2(fc11(x) * silu(fc12(x)))`: `fc12` is the gate.
 struct NomicBertMlp {
     fc11: Linear,
     fc12: Linear,
@@ -281,8 +259,7 @@ impl NomicBertMlp {
     }
 }
 
-/// A single post-norm encoder block: attention + residual + `norm1`, then SwiGLU + residual +
-/// `norm2` (`prenorm = false`).
+/// Post-norm block (`prenorm = false`).
 struct NomicBertLayer {
     attn: NomicBertSelfAttention,
     mlp: NomicBertMlp,
@@ -333,9 +310,7 @@ impl NomicBertEncoder {
         real_device: &Device,
         dtype: DType,
     ) -> Result<Self> {
-        // One RoPE cache per device location, shared by the layers mapped to that device.
-        // Build each cache only once (the first layer seen on that device) instead of
-        // reallocating and discarding a cos/sin table for every layer.
+        // One RoPE cache per device, shared by the layers on it.
         let mut ropes: HashMap<_, Arc<RotaryEmbedding>> = HashMap::new();
         for layer_idx in 0..cfg.n_layer {
             let device = mapper.device_for(layer_idx, false).unwrap_or(real_device);
@@ -376,8 +351,7 @@ impl NomicBertEncoder {
     ) -> Result<Tensor> {
         let mut hidden_states = hidden_states.clone();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            // Move the activations onto this layer's device before running it; layers may be
-            // split across devices (and differ from the embeddings device).
+            // Layers may be split across devices.
             hidden_states = mapper.map(hidden_states, layer_idx)?;
             let mask = attention_mask.get(hidden_states.device());
             hidden_states = layer.forward(&hidden_states, mask.as_option_tensor())?;
@@ -448,8 +422,7 @@ impl NomicBertEmbeddingModel {
         })
     }
 
-    /// Create an additive attention mask from input_ids (mask padding tokens), matching the
-    /// classic BERT encoder path.
+    /// Additive padding mask, as in the BERT encoder.
     fn make_attention_mask(&self, input_ids: &Tensor) -> Result<Option<Tensor>> {
         let (batch_size, seq_len) = input_ids.dims2()?;
 
@@ -464,11 +437,9 @@ impl NomicBertEmbeddingModel {
         // Expand to [batch_size, 1, 1, seq_len] for broadcasting.
         let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
 
-        // Convert to attention bias: 0 -> large negative, 1 -> 0. Using -10000.0 instead of
-        // NEG_INFINITY to avoid BF16 precision issues.
         let ones = Tensor::ones_like(&extended_mask)?;
         let inverted = ones.sub(&extended_mask)?;
-        let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
+        let mask_value = Tensor::new(MASKED_SCORE, input_ids.device())?;
         let extended_mask = inverted.broadcast_mul(&mask_value)?;
 
         Ok(Some(extended_mask))
@@ -484,12 +455,10 @@ impl EmbeddingModel for NomicBertEmbeddingModel {
             Some(mask) => AttentionMask::Custom(mask.to_dtype(hidden_states.dtype())?),
             None => AttentionMask::None,
         };
-        // Replicate the mask once per unique layer device so each layer's attention runs
-        // entirely on its own device, matching the mapped hidden states.
+        // One mask copy per layer device.
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
 
-        // Return the full sequence output (pooling is done in the pipeline).
-        // Layers may sit on other devices; callers expect the result on `device()`.
+        // Full token states (pooling is in the pipeline), returned on `device()`.
         self.encoder
             .forward(&hidden_states, &attention_mask, &*self.mapper)?
             .to_device(&self.device)
@@ -531,6 +500,10 @@ mod tests {
     use indicatif::MultiProgress;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
+    const LOOSE_TOL: f32 = 1e-4;
+    const TIGHT_TOL: f32 = 1e-5;
+    const REPEAT_TOL: f32 = 1e-6;
+
     fn loading_metadata(device: &Device, num_layers: usize) -> Result<NormalLoadingMetadata> {
         let mapper = DeviceMapSetting::dummy().into_mapper(
             num_layers,
@@ -571,8 +544,7 @@ mod tests {
         }
     }
 
-    // Random-init checkpoint with the exact nomic-embed-text-v1.5 tensor keys (no `bert.`
-    // prefix, `encoder.layers.{i}`, fused Wqkv, SwiGLU fc11/fc12/fc2, post-norm norm1/norm2).
+    // Random-init checkpoint with the published nomic-embed-text-v1.5 tensor names.
     fn write_checkpoint(
         cfg: &NomicBertConfig,
         dir: &std::path::Path,
@@ -610,9 +582,7 @@ mod tests {
             ts.insert(format!("{p}.norm2.weight"), one(h)?);
             ts.insert(format!("{p}.norm2.bias"), zero(h)?);
         }
-        // Biases are drawn in a second pass so the weight tensors above are identical
-        // whether or not bias flags are set (same seed, same weight draw order). This lets
-        // tests compare bias-free vs biased models on the very same weights.
+        // Biases are drawn second so weights match with and without bias flags.
         for l in 0..cfg.n_layer {
             let p = format!("encoder.layers.{l}");
             if cfg.qkv_proj_bias {
@@ -652,8 +622,7 @@ mod tests {
         NomicBertEmbeddingModel::new(cfg, vb, false, metadata, AttentionImplementation::Eager)
     }
 
-    // Mean-pool over tokens then L2-normalize — the sentence-transformers default that the
-    // pipeline applies on top of the model's token states.
+    // Mean pooling then L2 normalization, as the pipeline applies them.
     fn mean_pool_norm(hidden: &Tensor) -> Result<Tensor> {
         let pooled = hidden.mean(1)?; // (b, hidden)
         let norm = pooled.sqr()?.sum_keepdim(1)?.sqrt()?;
@@ -664,9 +633,7 @@ mod tests {
     fn nomic_bert_loader_size_accounting() {
         use crate::pipeline::{DeviceMappedModelLoader, NomicBertLoader};
 
-        // Hand-computed element counts for the toy config (h=16, i=32, vocab=24, 2 layers,
-        // type_vocab=2, all bias flags false): the loader's byte estimates must equal the
-        // checkpoint's actual tensor sizes.
+        // Hand-computed element counts for the toy config must match the loader estimates.
         let cfg = toy_config();
         let config = serde_json::to_string(&cfg).unwrap();
         let loader = NomicBertLoader;
@@ -680,8 +647,7 @@ mod tests {
             non_mapped_elems * 4
         );
 
-        // Per layer: Wqkv 3*16*16 + out_proj 16*16 + fc11 32*16 + fc12 32*16 + fc2 16*32
-        // + norm1/norm2 (weight+bias each) 4*16 = 2624 elems.
+        // Per layer: Wqkv 768, out_proj 256, fc11+fc12 1024, fc2 512, norms 64 = 2624.
         let per_layer_elems = 3 * 16 * 16 + 16 * 16 + 32 * 16 + 32 * 16 + 16 * 32 + 4 * 16;
         assert_eq!(
             loader
@@ -691,9 +657,7 @@ mod tests {
         );
         assert_eq!(loader.num_layers(&config).unwrap(), cfg.n_layer);
 
-        // Nomic-BERT has no ISQ-quantized weights (`isq_layer_regexes` is empty), so a pack
-        // factor > 1 must NOT shrink the estimates: device-map planning has to charge the
-        // full unquantized size or it will over-place layers on a device.
+        // No ISQ weights, so a pack factor must not shrink the estimates.
         assert_eq!(
             loader
                 .non_mapped_size_in_bytes(&config, DType::F32, 4, None)
@@ -705,6 +669,16 @@ mod tests {
                 .layer_sizes_in_bytes(&config, DType::F32, 4, None)
                 .unwrap(),
             vec![per_layer_elems * 4; cfg.n_layer]
+        );
+
+        // The activation budget covers the whole unchunked score matrix.
+        let params = crate::pipeline::AutoDeviceMapParams::Text {
+            max_seq_len: 8192,
+            max_batch_size: 2,
+        };
+        assert_eq!(
+            loader.mapped_max_act_size_elems(&config, &params).unwrap(),
+            2 * cfg.n_head * 8192 * 8192
         );
     }
 
@@ -745,8 +719,7 @@ mod tests {
         assert_eq!(cfg.head_dim(), 64);
         assert_eq!(cfg.rotary_dim(), 64);
 
-        // The published config carries both spellings with conflicting values; the nomic_bert
-        // names must win and the BERT-style duplicates must not break deserialization.
+        // Conflicting BERT-style duplicates must not break deserialization.
         let dual: NomicBertConfig = serde_json::from_str(
             r#"{"hidden_size": 768, "n_embd": 768, "num_hidden_layers": 12, "n_layer": 12,
                 "num_attention_heads": 12, "n_head": 12, "intermediate_size": 3072, "n_inner": 3072,
@@ -805,7 +778,7 @@ mod tests {
             .enumerate()
         {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
@@ -832,7 +805,7 @@ mod tests {
         let expect = [1., 2., 3., 4., 5. * c - 6. * s, 6. * c + 5. * s, 7., 8.];
         for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "partial rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
@@ -857,8 +830,7 @@ mod tests {
             "embeddings must be finite"
         );
 
-        // Sanity: pooled+normalized embedding of the same sequence is self-identical
-        // (cosine == 1), and a different sequence differs (cosine < 1).
+        // Same input gives cosine 1, a different one less.
         let e1 = mean_pool_norm(&hidden)?;
         let e1b = mean_pool_norm(&model.forward(&ids, &flash)?)?;
         let ids2 = Tensor::from_vec(vec![6u32, 7, 8, 9, 10], (1, 5), &device)?;
@@ -866,16 +838,14 @@ mod tests {
         let cos =
             |a: &Tensor, b: &Tensor| -> Result<f32> { a.mul(b)?.sum_all()?.to_scalar::<f32>() };
         assert!(
-            (cos(&e1, &e1b)? - 1.0).abs() < 1e-5,
+            (cos(&e1, &e1b)? - 1.0).abs() < TIGHT_TOL,
             "identical inputs must cosine to 1"
         );
         assert!(cos(&e1, &e2)? < 0.999, "distinct inputs must differ");
         Ok(())
     }
 
-    // Padding masking: in a batch with varying lengths, pad tokens (pad_token_id) must not
-    // leak into the real-token outputs. The real positions of a padded row must match the
-    // same sequence run on its own (unpadded), because attention to pad keys is masked out.
+    // A padded row must match the same sequence run alone.
     #[test]
     fn nomic_bert_padding_mask_batched() -> Result<()> {
         let device = Device::Cpu;
@@ -906,7 +876,7 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(
-            diff < 1e-4,
+            diff < LOOSE_TOL,
             "pad tokens leaked into real-token outputs (max diff {diff})"
         );
 
@@ -914,13 +884,11 @@ mod tests {
         let batch_alt = Tensor::from_vec(vec![1u32, 2, 3, 0, 0, 4, 5, 6, 7, 8], (2, 5), &device)?;
         let h2 = model.forward(&batch_alt, &flash)?;
         let d2 = (hidden - h2)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(d2 < 1e-6, "forward must be deterministic");
+        assert!(d2 < REPEAT_TOL, "forward must be deterministic");
         Ok(())
     }
 
-    // Pooling and normalization on a padded batch: the pooled+normalized embedding of a
-    // padded row (real tokens only, pads excluded from the mean) must match the embedding
-    // of the same sequence run unpadded.
+    // Pooled output of a padded row must match the unpadded run.
     #[test]
     fn nomic_bert_pooled_padded_matches_unpadded() -> Result<()> {
         padded_matches_unpadded(Device::Cpu)
@@ -960,7 +928,7 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(
-            diff < 1e-4,
+            diff < LOOSE_TOL,
             "pooled padded embedding differs from unpadded (max diff {diff})"
         );
 
@@ -971,14 +939,13 @@ mod tests {
             .sqrt()?
             .to_scalar::<f32>()?;
         assert!(
-            (norm - 1.0).abs() < 1e-4,
+            (norm - 1.0).abs() < LOOSE_TOL,
             "embedding must be unit norm, got {norm}"
         );
         Ok(())
     }
 
-    // Interleaved RoPE (rotary_emb_interleaved = true) must run and produce different
-    // outputs than the default NeoX layout on the same weights (different rotation pairing).
+    // Interleaved and NeoX RoPE must differ on the same weights.
     #[test]
     fn nomic_bert_interleaved_rotary() -> Result<()> {
         let device = Device::Cpu;
@@ -1010,14 +977,13 @@ mod tests {
             .all(|x| x.is_finite()));
         let diff = (h_neox - h_ilv)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(
-            diff > 1e-4,
+            diff > LOOSE_TOL,
             "interleaved RoPE must differ from NeoX on the same weights (diff {diff})"
         );
         Ok(())
     }
 
-    // Hand-computed interleaved (GPT-J style) RoPE: adjacent pairs (x0,x1),(x2,x3) rotate at
-    // inv_freq [1, 1/sqrt(1000)] for head_dim 4, base 1000.
+    // GPT-J pairs (x0,x1),(x2,x3) at inv_freq [1, 1/sqrt(1000)] for head_dim 4.
     #[test]
     fn rotary_matches_hand_computed_interleaved() -> Result<()> {
         let device = Device::Cpu;
@@ -1052,16 +1018,14 @@ mod tests {
             .enumerate()
         {
             assert!(
-                (g - e).abs() < 1e-5,
+                (g - e).abs() < TIGHT_TOL,
                 "interleaved rotary mismatch at {i}: got {g}, expected {e}"
             );
         }
         Ok(())
     }
 
-    // Bias flags: with qkv_proj_bias/mlp_fc1_bias/mlp_fc2_bias = true the model must load the
-    // bias tensors and actually use them (outputs differ from the bias-free model on the same
-    // weight values).
+    // Bias tensors must load and change the output.
     #[test]
     fn nomic_bert_bias_flags() -> Result<()> {
         let device = Device::Cpu;
@@ -1094,7 +1058,7 @@ mod tests {
             .all(|x| x.is_finite()));
         let diff = (h_free - h_bias)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(
-            diff > 1e-4,
+            diff > LOOSE_TOL,
             "bias tensors must affect the output (diff {diff})"
         );
         Ok(())
@@ -1105,8 +1069,7 @@ mod tests {
     fn nomic_bert_constructor_validation() -> Result<()> {
         let device = Device::Cpu;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
-        // A valid toy checkpoint; validation bails before any weight is read, so the weights
-        // themselves are irrelevant for these error cases.
+        // Validation fails before any weight is read.
         let path = write_checkpoint(&toy_config(), dir.path())?;
 
         let try_new = |cfg: &NomicBertConfig, attn: AttentionImplementation| -> Result<()> {
@@ -1187,9 +1150,7 @@ mod tests {
         Ok(())
     }
 
-    // Numerical parity against an independent scalar f32 reference for a tiny 1-layer model:
-    // embeddings + emb_ln, fused Wqkv + NeoX RoPE + scaled dot-product attention + out_proj,
-    // post-norm residual, SwiGLU MLP, post-norm residual.
+    // Parity with a scalar f32 reference for a one-layer model.
     #[test]
     fn nomic_bert_matches_scalar_reference() -> Result<()> {
         let device = Device::Cpu;
@@ -1338,7 +1299,7 @@ mod tests {
             for d in 0..h {
                 let diff = (got[t][d] - x[t][d]).abs();
                 assert!(
-                    diff < 1e-4,
+                    diff < LOOSE_TOL,
                     "reference parity mismatch at token {t} dim {d}: got {}, expected {} (diff {diff})",
                     got[t][d], x[t][d]
                 );
@@ -1347,11 +1308,7 @@ mod tests {
         Ok(())
     }
 
-    // Real-weight smoke test on a local nomic-embed-text-v1.5 directory (config.json,
-    // model.safetensors, tokenizer.json, 1_Pooling/config.json). Ignored by default so CI
-    // needs no files; run with:
-    //   NOMIC_BERT_MODEL_DIR=/path/to/nomic-embed-text-v1.5 \
-    //     cargo test -p hanzo-engine nomic_bert_real_weights -- --ignored
+    // Needs real weights: set NOMIC_BERT_MODEL_DIR and run with --ignored.
     #[test]
     #[ignore = "requires real nomic-embed-text-v1.5 weights; set NOMIC_BERT_MODEL_DIR"]
     fn nomic_bert_real_weights() -> Result<()> {
@@ -1415,7 +1372,7 @@ mod tests {
         );
         let norm: f32 = flat.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!(
-            (norm - 1.0).abs() < 1e-4,
+            (norm - 1.0).abs() < LOOSE_TOL,
             "embedding must be unit norm, got {norm}"
         );
         Ok(())

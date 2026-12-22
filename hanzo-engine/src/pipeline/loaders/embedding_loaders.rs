@@ -105,8 +105,7 @@ pub enum EmbeddingLoaderType {
     Ijepa,
     #[serde(rename = "bert", alias = "xlmroberta", alias = "roberta")]
     Bert,
-    /// Nomic-BERT text encoder (`nomic-ai/nomic-embed-text-v1.5`): RoPE instead of absolute
-    /// positions, fused Wqkv, SwiGLU MLP, post-norm blocks.
+    /// Nomic-BERT text encoder.
     #[serde(rename = "nomicbert")]
     NomicBert,
 }
@@ -1056,12 +1055,7 @@ impl DeviceMappedModelLoader for BertLoader {
     }
 }
 
-/// [`EmbeddingModelLoader`] for a Nomic-BERT encoder (`nomic-ai/nomic-embed-text-v1.5`).
-///
-/// Bidirectional (non-causal). Serves `NomicBertModel` checkpoints; RoPE replaces absolute
-/// position embeddings, attention uses a fused bias-free `Wqkv`, and the MLP is SwiGLU. The
-/// pipeline applies the model's `modules.json` pooling + normalization on top of the returned
-/// token states.
+/// [`EmbeddingModelLoader`] for `NomicBertModel` checkpoints.
 pub struct NomicBertLoader;
 
 impl EmbeddingModelLoader for NomicBertLoader {
@@ -1120,7 +1114,8 @@ impl DeviceMappedModelLoader for NomicBertLoader {
 
         let cfg: NomicBertConfig = serde_json::from_str(config)?;
 
-        Ok(max_batch_size * cfg.n_head * max_seq_len.min(&ATTENTION_CHUNK_SIZE).pow(2))
+        // Nomic-BERT attention is not chunked, so budget the whole score matrix.
+        Ok(max_batch_size * cfg.n_head * max_seq_len.pow(2))
     }
 
     fn non_mapped_max_act_size_elems(
@@ -1141,9 +1136,7 @@ impl DeviceMappedModelLoader for NomicBertLoader {
         let cfg: NomicBertConfig = serde_json::from_str(config)?;
 
         let elems = {
-            // Nomic-BERT uses plain unquantized embeddings and linears (`isq_layer_regexes`
-            // is empty and `get_layers` returns nothing), so no weights are ISQ-packed and
-            // the pack factor must not shrink these estimates.
+            // No ISQ weights, so the pack factor must not shrink these estimates.
             let word = cfg.n_embd * cfg.vocab_size;
             let token_type = cfg.n_embd * cfg.type_vocab_size;
             // Embedding LayerNorm `emb_ln` (weight + bias). No absolute position embeddings.
@@ -1165,11 +1158,7 @@ impl DeviceMappedModelLoader for NomicBertLoader {
         let h = cfg.n_embd;
         let i = cfg.n_inner;
         let per_layer_elems = {
-            // Plain unquantized linears: weights are never ISQ-packed, so the pack factor
-            // does not apply (see `non_mapped_size_in_bytes`). Fused Wqkv (3 * hidden out)
-            // and output projection. Upstream `NomicBertAttention` (nomic-ai/nomic-bert-2048,
-            // modeling_hf_nomic_bert.py) constructs both with `bias=config.qkv_proj_bias`, so
-            // the two bias terms share that flag.
+            // Unquantized linears; `Wqkv` and `out_proj` biases share `qkv_proj_bias`.
             let wqkv = h * (3 * h) + bias_if!(cfg.qkv_proj_bias, 3 * h);
             let out_proj = h * h + bias_if!(cfg.qkv_proj_bias, h);
             // SwiGLU: fc11 (up) and fc12 (gate) share the fc1 bias flag; fc2 the fc2 flag.
