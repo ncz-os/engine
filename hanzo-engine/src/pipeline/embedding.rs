@@ -19,9 +19,11 @@ use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::EmbeddingLoaderType;
 use crate::pipeline::EmbeddingModel;
 use crate::pipeline::EmbeddingModelLoader;
+use crate::pipeline::IsqModel;
 use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths};
 use crate::pipeline::{
-    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, Qwen3EmbeddingLoader, XLMRobertaLoader,
+    BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader, NomicBertLoader, Qwen3EmbeddingLoader,
+    XLMRobertaLoader,
 };
 use crate::pipeline::{ChatTemplate, EmbeddingModelPaths, IsqOrganization, Processor};
 use crate::prefix_cacher::PrefixCacheManagerV2;
@@ -194,6 +196,7 @@ impl EmbeddingLoaderBuilder {
             Some(EmbeddingLoaderType::Qwen3Embedding) => Box::new(Qwen3EmbeddingLoader),
             Some(EmbeddingLoaderType::Bert) => Box::new(BertLoader),
             Some(EmbeddingLoaderType::XLMRoberta) => Box::new(XLMRobertaLoader),
+            Some(EmbeddingLoaderType::NomicBert) => Box::new(NomicBertLoader),
             Some(EmbeddingLoaderType::Ijepa) => unreachable!("I-JEPA handled above"),
             None => Box::new(AutoEmbeddingLoader),
         };
@@ -662,6 +665,10 @@ impl Loader for EmbeddingLoader {
         let should_serialize = self.config.write_uqff.is_some();
         let should_quantize_pass = loading_isq;
 
+        if should_serialize && self.config.from_uqff.is_none() {
+            ensure_uqff_exportable(&mut *model)?;
+        }
+
         if (should_quantize_pass || should_serialize) && self.config.from_uqff.is_none() {
             if should_quantize_pass {
                 debug!("Applying ISQ to all ranks.");
@@ -861,6 +868,14 @@ fn apply_modules(
         xs = module.forward(&xs)?;
     }
     Ok(xs)
+}
+
+/// A model exposing no weights would serialize to an artifact that cannot be reloaded.
+pub(crate) fn ensure_uqff_exportable<M: IsqModel + ?Sized>(model: &mut M) -> Result<()> {
+    if model.get_layers().0.is_empty() && model.residual_tensors().is_empty() {
+        anyhow::bail!("UQFF export is not supported for this embedding architecture");
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]

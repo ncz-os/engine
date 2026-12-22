@@ -8,6 +8,7 @@ pub(crate) mod cuda_graph;
 mod diffusion;
 mod diffusion_lm;
 mod embedding;
+pub(crate) use embedding::ensure_uqff_exportable;
 mod ggml;
 mod gguf;
 pub(crate) mod hf;
@@ -71,13 +72,13 @@ pub use loaders::{
     Idefics2Loader, Idefics3Loader, LLaVALoader, LLaVANextLoader, LlamaLoader, Loader,
     LocalModelPaths, MambaLoader, MiniCpmOLoader, MiniMaxM2Loader, Mistral3Loader, MistralLoader,
     MixtralLoader, ModelKind, ModelPaths, MultimodalLoaderType, MultimodalModel,
-    MultimodalModelLoader, MuseTalkAnimationLoader, MuseTalkComponents, NormalLoaderType,
-    NormalLoadingMetadata, NormalModel, NormalModelLoader, OlmoLoader, Phi2Loader, Phi3Loader,
-    Phi3VLoader, Phi3_5MoELoader, Phi4MMLoader, PrettyName, QuantizationKind, Qwen2Loader,
-    Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader, Qwen3Loader, Qwen3MoELoader,
-    Qwen3NextLoader, Qwen3OmniLoader, Qwen3VLLoader, Qwen3VLMoELoader, Qwen3_5Loader,
-    Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource, VLlama4Loader,
-    VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
+    MultimodalModelLoader, MuseTalkAnimationLoader, MuseTalkComponents, NomicBertLoader,
+    NormalLoaderType, NormalLoadingMetadata, NormalModel, NormalModelLoader, OlmoLoader,
+    Phi2Loader, Phi3Loader, Phi3VLoader, Phi3_5MoELoader, Phi4MMLoader, PrettyName,
+    QuantizationKind, Qwen2Loader, Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader,
+    Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader, Qwen3OmniLoader, Qwen3VLLoader, Qwen3VLMoELoader,
+    Qwen3_5Loader, Qwen3_5MoeLoader, QwenImageLoader, SmolLm3Loader, Starcoder2Loader, TokenSource,
+    VLlama4Loader, VLlamaLoader, VoxtralLoader, XLMRobertaLoader, Zen6Loader,
 };
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_device_layers_for_loader(
