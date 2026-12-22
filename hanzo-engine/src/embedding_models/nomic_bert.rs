@@ -227,8 +227,13 @@ impl NomicBertSelfAttention {
         // rotary_dim/2 columns, so a fractional rotary_emb_fraction rotates only the leading
         // dimensions and passes the rest through, as in the upstream reference.
         let (cos, sin) = self.rotary_emb.get_cos_sin()?;
-        let cos = cos.narrow(0, 0, seq_len)?;
-        let sin = sin.narrow(0, 0, seq_len)?;
+        let mut cos = cos.narrow(0, 0, seq_len)?;
+        let mut sin = sin.narrow(0, 0, seq_len)?;
+        // The CUDA kernel takes one cache row for every token in the batch.
+        if query.device().is_cuda() && batch_size > 1 {
+            cos = cos.repeat((batch_size, 1))?;
+            sin = sin.repeat((batch_size, 1))?;
+        }
         let (query, key) =
             crate::layers::apply_rotary_selected_qk(&query, &key, &cos, &sin, self.is_neox)?;
 
