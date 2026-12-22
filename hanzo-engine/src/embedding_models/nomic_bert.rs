@@ -916,7 +916,19 @@ mod tests {
     // of the same sequence run unpadded.
     #[test]
     fn nomic_bert_pooled_padded_matches_unpadded() -> Result<()> {
-        let device = Device::Cpu;
+        padded_matches_unpadded(Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn nomic_bert_pooled_padded_matches_unpadded_cuda() -> Result<()> {
+        if !hanzo_ml::utils::cuda_is_available() {
+            return Ok(());
+        }
+        padded_matches_unpadded(Device::new_cuda(0)?)
+    }
+
+    fn padded_matches_unpadded(device: Device) -> Result<()> {
         let cfg = toy_config(); // pad_token_id = Some(0)
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let path = write_checkpoint(&cfg, dir.path())?;
