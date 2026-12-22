@@ -146,9 +146,19 @@ pub fn load_llama_base_for_training(
     let tokenizer_path = require(model_id, "tokenizer.json")?;
     let tokenizer =
         tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
+    let tokenizer_config_path = resolve(model_id, "tokenizer_config.json")?;
+    let weight_paths = weight_files(model_id)?;
+
+    let mut measured_files = weight_paths.clone();
+    measured_files.push(config_path);
+    measured_files.push(tokenizer_path);
+    if let Some(tc_path) = tokenizer_config_path {
+        measured_files.push(tc_path);
+    }
+    let base_model_sha256 = hanzo_train::provenance::measure_base_files(&measured_files)?;
 
     let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
-        weight_files(model_id)?,
+        weight_paths,
         Vec::new(),
         Some(dtype),
         device,
@@ -185,6 +195,7 @@ pub fn load_llama_base_for_training(
         weights: Weights::new(weights, dtype, device.clone()),
         bos_token_id,
         eos_token_id,
+        base_model_sha256,
     }))
 }
 

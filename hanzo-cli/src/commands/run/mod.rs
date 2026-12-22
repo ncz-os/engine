@@ -65,7 +65,7 @@ pub async fn run_interactive(
     // Build the Hanzo instance
     let mut builder = ServerBuilder::new()
         .with_model(model_selected)
-        .with_max_seqs(runtime.max_seqs)
+        .with_max_seqs_optional(runtime.max_seqs)
         .with_no_kv_cache(runtime.no_kv_cache)
         .with_token_source(global.token_source)
         .with_interactive_mode(true)

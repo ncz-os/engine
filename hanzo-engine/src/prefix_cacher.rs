@@ -714,6 +714,38 @@ impl PrefixCacheManagerV2 {
             .map(|arc| (*arc).clone())
     }
 
+    /// Lookup a recurrent-state snapshot for an exact scoped paged-attention block-hash key,
+    /// validating it before cloning or promoting its LRU position.
+    pub fn get_paged_recurrent_prefix_if_valid<F>(
+        &mut self,
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
+        is_valid: F,
+    ) -> Option<Vec<RecurrentStateSnapshot>>
+    where
+        F: FnOnce(&[RecurrentStateSnapshot]) -> bool,
+    {
+        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
+            return None;
+        }
+
+        let key = PagedRecurrentKey {
+            scope: scope.clone(),
+            block_hashes: block_hashes.to_vec(),
+        };
+        let valid = self
+            .paged_recurrent_caches
+            .get(&key)
+            .is_some_and(|snapshots| is_valid(snapshots));
+        if !valid {
+            return None;
+        }
+        let snapshots = self.paged_recurrent_caches.shift_remove(&key)?;
+        let out = (*snapshots).clone();
+        self.paged_recurrent_caches.insert(key, snapshots);
+        Some(out)
+    }
+
     /// Zero-copy shared lookup of the longest recurrent-state snapshot matching any non-empty
     /// prefix of `block_hashes` within `scope`.
     pub fn get_longest_paged_recurrent_prefix_shared(

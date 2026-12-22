@@ -16,6 +16,7 @@ use crate::data::load_jsonl;
 use crate::device::{
     format_device, format_dtype, select_training_device_and_dtype, TrainDType, TrainDevice,
 };
+use crate::provenance::{sha256_file_streaming, TrainingProvenanceReceipt};
 use crate::types::{AdamParams, LoraConfig, ModelInput, SamplingParams};
 
 /// Configuration for a supervised fine-tuning run.
@@ -69,6 +70,8 @@ pub struct SftReport {
     pub final_loss: f32,
     /// Loss recorded at every step, in order.
     pub loss_history: Vec<f32>,
+    /// Canonical provenance receipt written alongside the adapter (`provenance_receipt.json`).
+    pub receipt: TrainingProvenanceReceipt,
     /// The smoke-check completion, if `sample_prompt` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample: Option<String>,
@@ -121,6 +124,9 @@ pub fn run_sft_with_client(
         "base loaded, adapters injected"
     );
 
+    let dataset_sha256 = sha256_file_streaming(&cfg.data)?;
+    client.set_dataset_sha256(dataset_sha256);
+
     let dataset = load_jsonl(
         &cfg.data,
         client.tokenizer(),
@@ -169,13 +175,16 @@ pub fn run_sft_with_client(
     let initial_loss = loss_history.first().copied();
     let final_loss = loss_history.last().copied().unwrap_or(0.0);
 
-    let adapter = client.save_weights_and_get_sampling_client(&cfg.out)?;
+    let (adapter, receipt) = client.save_weights_with_receipt(&cfg.out, None, None)?;
     tracing::info!(
         adapter = %adapter.display(),
         elapsed_secs,
         steps_per_sec,
         tokens_per_sec,
-        "saved LoRA adapter"
+        base_model_sha256 = %receipt.base_model_sha256,
+        adapter_sha256 = %receipt.adapter_sha256,
+        receipt_sha256 = %receipt.receipt_sha256,
+        "saved LoRA adapter + provenance receipt"
     );
 
     let sample = match &cfg.sample_prompt {
@@ -208,6 +217,7 @@ pub fn run_sft_with_client(
         initial_loss,
         final_loss,
         loss_history,
+        receipt,
         sample,
     })
 }
@@ -229,7 +239,28 @@ mod tests {
 
     #[test]
     fn sft_report_json_roundtrip() {
+        use crate::provenance::{HardwareFingerprint, ProvenanceReceiptInput};
+
         let (steps_per_sec, tokens_per_sec) = SftReport::throughput(4, 128, 0.5);
+        let receipt = TrainingProvenanceReceipt::build(ProvenanceReceiptInput {
+            base_model_sha256: "a".repeat(64),
+            adapter_sha256: "b".repeat(64),
+            adapter_config_sha256: "c".repeat(64),
+            dataset_sha256: Some("d".repeat(64)),
+            steps: 4,
+            loss_curve: vec![3.5, 2.75, 1.9, 1.25],
+            trainable_params: 65_536,
+            lora_config: LoraConfig::default(),
+            hardware: HardwareFingerprint {
+                arch: "aarch64".to_string(),
+                os: "linux".to_string(),
+                device: "cuda:0".to_string(),
+                dtype: "BF16".to_string(),
+                cpu_threads: 8,
+                hostname: "test-host".to_string(),
+            },
+        })
+        .unwrap();
         let report = SftReport {
             adapter: PathBuf::from("/tmp/adapter"),
             trainable_params: 65_536,
@@ -243,6 +274,7 @@ mod tests {
             initial_loss: Some(3.5),
             final_loss: 1.25,
             loss_history: vec![3.5, 2.75, 1.9, 1.25],
+            receipt,
             sample: Some("hello".to_string()),
         };
 

@@ -153,6 +153,17 @@ pub struct PeftAdapterConfig {
     pub lora_alpha: f64,
     pub target_modules: Vec<String>,
     pub bias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_base_sha256: Option<String>,
+}
+
+impl PeftAdapterConfig {
+    pub fn with_parent_base(c: &LoraConfig, parent_base_sha256: Option<String>) -> Self {
+        Self {
+            parent_base_sha256,
+            ..Self::from(c)
+        }
+    }
 }
 
 impl From<&LoraConfig> for PeftAdapterConfig {
@@ -164,6 +175,7 @@ impl From<&LoraConfig> for PeftAdapterConfig {
             lora_alpha: c.alpha,
             target_modules: c.target_modules.clone(),
             bias: "none".to_string(),
+            parent_base_sha256: None,
         }
     }
 }

@@ -72,7 +72,7 @@ pub(crate) async fn start_serve_config(
     let (model_configs, cpu) = build_model_configs(&models, &runtime, &global.token_source).await?;
 
     let mut builder = ServerBuilder::new()
-        .with_max_seqs(runtime.max_seqs)
+        .with_max_seqs_optional(runtime.max_seqs)
         .with_no_kv_cache(runtime.no_kv_cache)
         .with_token_source(global.token_source)
         .with_interactive_mode(false)
@@ -249,7 +249,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     let (model_configs, cpu) = build_model_configs(&models, &runtime, &global.token_source).await?;
 
     let mut builder = ServerBuilder::new()
-        .with_max_seqs(runtime.max_seqs)
+        .with_max_seqs_optional(runtime.max_seqs)
         .with_no_kv_cache(runtime.no_kv_cache)
         .with_token_source(global.token_source)
         .with_interactive_mode(true)

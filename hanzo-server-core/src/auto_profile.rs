@@ -186,6 +186,23 @@ pub const DEFAULT_AUTO_Q4_TOTAL_TOKENS: usize = 262_144;
 /// auto-selection promotes KV cache precision to 3-bit Polar/TurboQuant `Q3` (`~3.59 GiB` / 1M).
 pub const DEFAULT_AUTO_Q3_TOTAL_TOKENS: usize = 1_048_576;
 
+const GIB: usize = 1024 * 1024 * 1024;
+
+/// Minimum extra unified-memory headroom required above the DFlash 2 drafter's weight footprint
+/// before auto-enabling an opportunistically discovered drafter (4 GiB).
+pub const DFLASH_AUTO_HEADROOM_MARGIN_BYTES: usize = 4 * GIB;
+
+/// Unified-memory headroom below which zero-flag `max_seqs` clamps to 4 and KV cache promotes
+/// to compact 4-bit `Q4` (8 GiB).
+pub const TIGHT_UNIFIED_HEADROOM_BYTES: usize = 8 * GIB;
+
+/// Unified-memory headroom below which zero-flag `max_seqs` clamps to 8 (16 GiB).
+pub const MODERATE_UNIFIED_HEADROOM_BYTES: usize = 16 * GIB;
+
+fn bytes_to_gib(bytes: usize) -> f64 {
+    bytes as f64 / GIB as f64
+}
+
 /// Parse an explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` override
 /// (`"q4" | "int4" | "q3" | "turboquant" | "polar" | "fp8" | "f8e4m3" | "int8" | "auto"`).
 pub fn kv_cache_dtype_env_override() -> Option<PagedCacheType> {
@@ -269,6 +286,38 @@ fn is_valid_dflash_dir(dir: &Path) -> bool {
     dir.is_dir() && dir.join("config.json").is_file() && dir.join("model.safetensors").is_file()
 }
 
+/// Estimates the on-disk weight footprint (bytes) of a DFlash 2 checkpoint directory or `.gguf`
+/// file so unified-memory headroom checks can decide whether the drafter fits without crashing
+/// the primary model load.
+pub fn estimate_dflash_checkpoint_bytes(path: &Path) -> usize {
+    if path.is_file() {
+        return std::fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+    }
+    if !path.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            if !p.is_file() {
+                return None;
+            }
+            let is_weight = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("safetensors") || e.eq_ignore_ascii_case("gguf")
+            });
+            is_weight
+                .then(|| std::fs::metadata(&p).ok().map(|m| m.len() as usize))
+                .flatten()
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Candidate local directories searched for a `zen7-dflash2` checkpoint in priority order:
 /// 1. `<model_dir>/../zen7-dflash2` (when `model_id` points to a local directory or file)
 /// 2. `~/.hanzo/models/zen7-dflash2`
@@ -293,21 +342,45 @@ pub fn dflash_candidate_dirs(model_id: &str, home_dir: Option<&Path>) -> Vec<Pat
     candidates
 }
 
-/// Resolve the DFlash 2 drafter `(path, block_size)` for `model_id`:
-/// - If `disabled` (`--no-dflash`) or `ENGINE_DFLASH=0`, returns `None`.
-/// - If `explicit` is `Some(...)`, honors the caller's path & block size.
-/// - Otherwise, for Zen 7 models, auto-discovers a local `zen7-dflash2` directory containing
-///   both `config.json` and `model.safetensors`.
+/// Resolve the DFlash 2 drafter `(path, block_size)` for `model_id` without unified-memory
+/// headroom constraints (discrete VRAM GPU or CPU path).
+///
+/// Prefer [`resolve_dflash_for_model_with_headroom`] when running on unified-memory devices so
+/// auto-discovered DFlash automatically skips when physical headroom is tight (requiring zero
+/// `ENGINE_DFLASH=0` env vars).
 pub fn auto_discover_dflash_for_model(
     model_id: &str,
     explicit: Option<&(String, usize)>,
     disabled: bool,
 ) -> Option<(String, usize)> {
+    resolve_dflash_for_model_with_headroom(model_id, explicit, disabled, None).unwrap_or(None)
+}
+
+/// Headroom-aware DFlash 2 drafter resolver for `model_id`:
+/// - If `disabled` (`--no-dflash` or legacy `ENGINE_DFLASH=0`), returns `Ok(None)`.
+/// - If `explicit` (`--dflash <path>`) is `Some(...)`:
+///   - On unified-memory hosts (`available_headroom_bytes = Some(h)`), **fails closed** with
+///     `ERR_UNIFIED_MEMORY_ADMISSION_DENIED` if `h < drafter_bytes` (no silent surprise when the
+///     operator explicitly requested DFlash without sufficient room).
+///   - Otherwise returns `Ok(Some(explicit))`.
+/// - Otherwise, for Zen 7 models, auto-discovers a local `zen7-dflash2` directory containing both
+///   `config.json` and `model.safetensors`:
+///   - On unified-memory hosts (`Some(h)`), auto-enables seamlessly iff
+///     `h >= drafter_bytes + 4 GiB` ([`DFLASH_AUTO_HEADROOM_MARGIN_BYTES`]); when headroom is
+///     tight, cleanly logs `INFO` and returns `Ok(None)` so the primary model boots cleanly with
+///     zero `ENGINE_DFLASH=0` env var and zero crash.
+pub fn resolve_dflash_for_model_with_headroom(
+    model_id: &str,
+    explicit: Option<&(String, usize)>,
+    disabled: bool,
+    available_headroom_bytes: Option<usize>,
+) -> anyhow::Result<Option<(String, usize)>> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    auto_discover_dflash_with_roots(
+    resolve_dflash_with_roots_and_headroom(
         model_id,
         explicit,
         disabled || dflash_env_disabled(),
+        available_headroom_bytes,
         home.as_deref(),
         &[],
     )
@@ -321,28 +394,89 @@ pub fn auto_discover_dflash_with_roots(
     home_dir: Option<&Path>,
     extra_candidates: &[PathBuf],
 ) -> Option<(String, usize)> {
+    resolve_dflash_with_roots_and_headroom(
+        model_id,
+        explicit,
+        disabled,
+        None,
+        home_dir,
+        extra_candidates,
+    )
+    .unwrap_or(None)
+}
+
+/// Testable core of [`resolve_dflash_for_model_with_headroom`] allowing custom candidate roots
+/// and injected unified-memory headroom.
+pub fn resolve_dflash_with_roots_and_headroom(
+    model_id: &str,
+    explicit: Option<&(String, usize)>,
+    disabled: bool,
+    available_headroom_bytes: Option<usize>,
+    home_dir: Option<&Path>,
+    extra_candidates: &[PathBuf],
+) -> anyhow::Result<Option<(String, usize)>> {
     if disabled {
-        return None;
+        return Ok(None);
     }
     if let Some(exp) = explicit {
-        return Some(exp.clone());
+        if let Some(headroom) = available_headroom_bytes {
+            let drafter_path = Path::new(&exp.0);
+            let drafter_bytes = estimate_dflash_checkpoint_bytes(drafter_path);
+            if (drafter_bytes > 0 && headroom < drafter_bytes)
+                || (drafter_path.exists() && headroom == 0)
+            {
+                anyhow::bail!(
+                    "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: explicit --dflash `{}` requires {:.2} GiB, \
+                     but only {:.2} GiB unified-memory headroom remains after primary model + infra \
+                     reserve + peer leases. Free host memory or omit --dflash.",
+                    exp.0,
+                    bytes_to_gib(drafter_bytes),
+                    bytes_to_gib(headroom),
+                );
+            }
+        }
+        return Ok(Some(exp.clone()));
     }
     if !is_zen7_model_id(model_id) {
-        return None;
+        return Ok(None);
     }
     let mut candidates = dflash_candidate_dirs(model_id, home_dir);
     candidates.extend(extra_candidates.iter().cloned());
     for dir in candidates {
         if is_valid_dflash_dir(&dir) {
             let resolved = dir.to_string_lossy().to_string();
+            if let Some(headroom) = available_headroom_bytes {
+                let drafter_bytes = estimate_dflash_checkpoint_bytes(&dir);
+                let required = drafter_bytes.saturating_add(DFLASH_AUTO_HEADROOM_MARGIN_BYTES);
+                if headroom < required {
+                    info!(
+                        "Auto-skipping optional Zen 7 DFlash 2 drafter at `{resolved}` for model \
+                         `{model_id}`: unified-memory headroom {:.2} GiB < required {:.2} GiB \
+                         (drafter {:.2} GiB + {:.2} GiB safety margin); primary model will boot \
+                         cleanly without DFlash.",
+                        bytes_to_gib(headroom),
+                        bytes_to_gib(required),
+                        bytes_to_gib(drafter_bytes),
+                        bytes_to_gib(DFLASH_AUTO_HEADROOM_MARGIN_BYTES),
+                    );
+                    return Ok(None);
+                }
+                info!(
+                    "Auto-discovered Zen 7 DFlash 2 drafter at `{resolved}` for model `{model_id}` \
+                     (headroom {:.2} GiB >= required {:.2} GiB; pass --no-dflash to opt out).",
+                    bytes_to_gib(headroom),
+                    bytes_to_gib(required),
+                );
+                return Ok(Some((resolved, 0)));
+            }
             info!(
                 "Auto-discovered Zen 7 DFlash 2 drafter at `{resolved}` for model `{model_id}` \
-                 (pass --no-dflash or ENGINE_DFLASH=0 to opt out)."
+                 (pass --no-dflash to opt out)."
             );
-            return Some((resolved, 0));
+            return Ok(Some((resolved, 0)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Resolve effective PagedAttention enablement when a DFlash drafter is attached.
@@ -695,12 +829,53 @@ impl AutoHardwareProfile {
         target_context_len: Option<usize>,
         max_seqs: usize,
     ) -> PagedCacheType {
-        self.resolve_kv_cache_type_with_env(
+        self.resolve_kv_cache_type_with_headroom(
             requested,
             kv_cache_dtype_env_override(),
             target_context_len,
             max_seqs,
+            None,
         )
+    }
+
+    /// Headroom-aware variant of [`Self::resolve_kv_cache_type`]: when unified-memory headroom
+    /// after primary weights + overhead + `infra_reserve` is tight (`< 8 GiB`), automatically
+    /// promotes `Auto` KV cache to 4-bit `Q4` so bare `hanzo-engine serve -m <model>` fits
+    /// without `--pa-cache-type` or `ENGINE_KV_CACHE_DTYPE`.
+    pub fn resolve_kv_cache_type_for_headroom(
+        &self,
+        requested: PagedCacheType,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+        available_headroom_bytes: Option<usize>,
+    ) -> PagedCacheType {
+        self.resolve_kv_cache_type_with_headroom(
+            requested,
+            kv_cache_dtype_env_override(),
+            target_context_len,
+            max_seqs,
+            available_headroom_bytes,
+        )
+    }
+
+    /// Resolve effective concurrent sequence limit without requiring `--max-seqs`:
+    /// - Explicit `--max-seqs N` (`Some(n)`) always wins (`n.max(1)`).
+    /// - Otherwise starts from the hardware profile's `recommended_max_seqs` and clamps cleanly
+    ///   on tight unified-memory hosts (`< 8 GiB` headroom -> `<= 4`, `< 16 GiB` -> `<= 8`).
+    pub fn resolve_max_seqs(
+        &self,
+        explicit: Option<usize>,
+        available_headroom_bytes: Option<usize>,
+    ) -> usize {
+        if let Some(n) = explicit {
+            return n.max(1);
+        }
+        let base = self.recommended_max_seqs.max(1);
+        match available_headroom_bytes {
+            Some(h) if h < TIGHT_UNIFIED_HEADROOM_BYTES => base.min(4),
+            Some(h) if h < MODERATE_UNIFIED_HEADROOM_BYTES => base.min(8),
+            _ => base,
+        }
     }
 
     /// Record the KV cache type the engine will actually use, so the startup banner
@@ -712,6 +887,16 @@ impl AutoHardwareProfile {
         self.kv_cache_dtype = kv_cache_type_label(effective).to_string();
     }
 
+    /// Record the resolved `max_seqs` so startup logs and `/health` reflect the active limit.
+    pub fn set_effective_max_seqs(&mut self, max_seqs: usize) {
+        self.recommended_max_seqs = max_seqs.max(1);
+    }
+
+    /// Record whether DFlash 2 was actually enabled after headroom checks.
+    pub fn set_effective_dflash_auto(&mut self, enabled: bool) {
+        self.dflash_auto_discover = enabled;
+    }
+
     /// Deterministic testable core of [`Self::resolve_kv_cache_type`].
     pub fn resolve_kv_cache_type_with_env(
         &self,
@@ -719,6 +904,24 @@ impl AutoHardwareProfile {
         env_override: Option<PagedCacheType>,
         target_context_len: Option<usize>,
         max_seqs: usize,
+    ) -> PagedCacheType {
+        self.resolve_kv_cache_type_with_headroom(
+            requested,
+            env_override,
+            target_context_len,
+            max_seqs,
+            None,
+        )
+    }
+
+    /// Deterministic testable core of [`Self::resolve_kv_cache_type_for_headroom`].
+    pub fn resolve_kv_cache_type_with_headroom(
+        &self,
+        requested: PagedCacheType,
+        env_override: Option<PagedCacheType>,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+        available_headroom_bytes: Option<usize>,
     ) -> PagedCacheType {
         if requested != PagedCacheType::Auto {
             return requested;
@@ -734,6 +937,9 @@ impl AutoHardwareProfile {
             return PagedCacheType::Q3;
         }
         if ctx >= DEFAULT_AUTO_Q4_CONTEXT_LEN || total_tokens >= DEFAULT_AUTO_Q4_TOTAL_TOKENS {
+            return PagedCacheType::Q4;
+        }
+        if available_headroom_bytes.is_some_and(|h| h < TIGHT_UNIFIED_HEADROOM_BYTES) {
             return PagedCacheType::Q4;
         }
         PagedCacheType::Auto
@@ -917,6 +1123,172 @@ mod tests {
         assert_eq!(
             auto_discover_dflash_with_roots(&non_zen.to_string_lossy(), None, false, None, &[]),
             None
+        );
+    }
+
+    #[test]
+    fn dflash_auto_discovery_is_headroom_aware_and_explicit_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_dir = tmp.path().join("zen7-35b-a3b-nvfp4-v2f");
+        let dflash_dir = tmp.path().join("zen7-dflash2");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        std::fs::write(dflash_dir.join("config.json"), "{}").unwrap();
+        // Sparse 2 GiB drafter checkpoint so metadata reports exact size without using disk.
+        let weights = dflash_dir.join("model.safetensors");
+        std::fs::File::create(&weights)
+            .unwrap()
+            .set_len((2 * GIB) as u64)
+            .unwrap();
+
+        let model_str = model_dir.to_string_lossy().to_string();
+        let dflash_str = dflash_dir.to_string_lossy().to_string();
+        assert_eq!(estimate_dflash_checkpoint_bytes(&dflash_dir), 2 * GIB);
+
+        // 1. Ample headroom (10 GiB >= 2 GiB drafter + 4 GiB margin = 6 GiB) -> auto-enabled
+        //    seamlessly with zero env vars.
+        let ample = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            None,
+            false,
+            Some(10 * GIB),
+            None,
+            &[],
+        )
+        .expect("ample headroom must succeed");
+        assert_eq!(ample, Some((dflash_str.clone(), 0)));
+
+        // Exact boundary (6 GiB == 2 GiB drafter + 4 GiB margin) -> auto-enabled.
+        let boundary = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            None,
+            false,
+            Some(6 * GIB),
+            None,
+            &[],
+        )
+        .expect("boundary headroom must succeed");
+        assert_eq!(boundary, Some((dflash_str.clone(), 0)));
+
+        // 2. Tight headroom (5 GiB < 6 GiB required, or 1 GiB) -> auto-discovered DFlash is
+        //    cleanly skipped (Ok(None)) so primary model boots without ENGINE_DFLASH=0 or crash.
+        let tight = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            None,
+            false,
+            Some(5 * GIB),
+            None,
+            &[],
+        )
+        .expect("tight headroom must cleanly skip optional auto-discovered DFlash");
+        assert_eq!(tight, None);
+
+        let very_tight = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            None,
+            false,
+            Some(1 * GIB),
+            None,
+            &[],
+        )
+        .expect("very tight headroom must cleanly skip optional auto-discovered DFlash");
+        assert_eq!(very_tight, None);
+
+        // 3. Explicit --dflash with insufficient headroom (< 2 GiB drafter) MUST fail closed!
+        let explicit = (dflash_str.clone(), 8usize);
+        let err = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            Some(&explicit),
+            false,
+            Some(1 * GIB),
+            None,
+            &[],
+        )
+        .expect_err("explicit --dflash without enough headroom must fail closed")
+        .to_string();
+        assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+
+        // Explicit --dflash when headroom covers the drafter (>= 2 GiB) succeeds even inside the
+        // 4 GiB opportunistic auto-discovery margin.
+        let explicit_ok = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            Some(&explicit),
+            false,
+            Some(3 * GIB),
+            None,
+            &[],
+        )
+        .expect("explicit --dflash with headroom >= drafter_bytes must succeed");
+        assert_eq!(explicit_ok, Some(explicit));
+
+        // 4. Explicit --no-dflash forces off even with ample headroom.
+        let opted_out = resolve_dflash_with_roots_and_headroom(
+            &model_str,
+            None,
+            true,
+            Some(32 * GIB),
+            None,
+            &[],
+        )
+        .expect("--no-dflash must succeed");
+        assert_eq!(opted_out, None);
+    }
+
+    #[test]
+    fn zero_flag_max_seqs_and_kv_cache_adapt_to_unified_headroom() {
+        let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        let cpu = AutoHardwareProfile::for_backend("cpu", None, false);
+
+        // Ample headroom keeps hardware-recommended max_seqs and full-precision Auto KV cache.
+        assert_eq!(blackwell.resolve_max_seqs(None, Some(32 * GIB)), 16);
+        assert_eq!(cpu.resolve_max_seqs(None, Some(32 * GIB)), 4);
+        assert_eq!(
+            blackwell.resolve_kv_cache_type_with_headroom(
+                PagedCacheType::Auto,
+                None,
+                Some(32_768),
+                16,
+                Some(32 * GIB),
+            ),
+            PagedCacheType::Q4 // 32768 * 16 = 524288 >= 262144
+        );
+        assert_eq!(
+            blackwell.resolve_kv_cache_type_with_headroom(
+                PagedCacheType::Auto,
+                None,
+                Some(8_192),
+                4,
+                Some(32 * GIB),
+            ),
+            PagedCacheType::Auto
+        );
+
+        // Moderate headroom (< 16 GiB) clamps max_seqs to <= 8; tight (< 8 GiB) clamps to <= 4
+        // and promotes KV cache to compact Q4 with zero flags and zero env vars.
+        assert_eq!(blackwell.resolve_max_seqs(None, Some(12 * GIB)), 8);
+        assert_eq!(blackwell.resolve_max_seqs(None, Some(4 * GIB)), 4);
+        assert_eq!(
+            blackwell.resolve_kv_cache_type_with_headroom(
+                PagedCacheType::Auto,
+                None,
+                Some(8_192),
+                4,
+                Some(4 * GIB),
+            ),
+            PagedCacheType::Q4
+        );
+
+        // Explicit --max-seqs and --pa-cache-type always win.
+        assert_eq!(blackwell.resolve_max_seqs(Some(24), Some(4 * GIB)), 24);
+        assert_eq!(
+            blackwell.resolve_kv_cache_type_with_headroom(
+                PagedCacheType::F8E4M3,
+                None,
+                Some(8_192),
+                4,
+                Some(4 * GIB),
+            ),
+            PagedCacheType::F8E4M3
         );
     }
 

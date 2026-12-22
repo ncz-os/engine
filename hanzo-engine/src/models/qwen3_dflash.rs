@@ -50,6 +50,7 @@ use hanzo_nn::Linear;
 use hanzo_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -2242,6 +2243,20 @@ const ADAPTIVE_DEFAULT_INITIAL_BS: usize = 8;
 const ADAPTIVE_WARMUP_ROUNDS: usize = 4;
 const ADAPTIVE_PROBE_STEPS: usize = 3;
 const ADAPTIVE_CUDA_GRAPH_DISCOUNT: f64 = 0.85;
+/// Consecutive sequences standing down because speculative decode is slower than
+/// plain decode before entering cooldown.
+const ADAPTIVE_COOLDOWN_TRIGGER: usize = 3;
+/// Number of subsequent sequences skipped during cooldown before allowing 1 re-probe
+/// sequence to re-evaluate whether speculative decode beats plain decode.
+const ADAPTIVE_COOLDOWN_SKIP_SEQS: usize = 32;
+
+const fn adaptive_plain_decode_label(is_cuda_backend: bool) -> &'static str {
+    if is_cuda_backend {
+        "CUDA-graph decode"
+    } else {
+        "plain decode"
+    }
+}
 
 fn dflash_adaptive_enabled() -> bool {
     crate::engine_env_bool("ENGINE_DFLASH_ADAPTIVE", "HANZO_DFLASH_ADAPTIVE", true)
@@ -2252,6 +2267,13 @@ enum AdaptiveDecision {
     Draft(usize),
     ProbePlain,
     Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdaptiveOutcome {
+    None,
+    BecameActive,
+    StoodDown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2307,31 +2329,152 @@ impl SeqAdaptiveState {
             stand_down_reason: None,
         }
     }
+
+    fn stood_down(max_bs: usize, reason: String) -> Self {
+        Self {
+            active_bs: max_bs.min(ADAPTIVE_DEFAULT_INITIAL_BS).max(2.min(max_bs)),
+            phase: AdaptivePhase::StoodDown,
+            last_step: None,
+            stand_down_reason: Some(reason),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct AdaptiveDFlashGate {
     enabled: bool,
     max_bs: usize,
+    is_cuda_backend: bool,
+    cooldown_trigger: usize,
+    cooldown_skip_seqs: usize,
+    consecutive_stand_downs: AtomicUsize,
+    cooldown_skip_remaining: AtomicUsize,
     seqs: HashMap<usize, SeqAdaptiveState>,
 }
 
 impl AdaptiveDFlashGate {
     fn new(max_bs: usize, enabled: bool) -> Self {
+        Self::with_options(
+            max_bs,
+            enabled,
+            cfg!(feature = "cuda"),
+            ADAPTIVE_COOLDOWN_TRIGGER,
+            ADAPTIVE_COOLDOWN_SKIP_SEQS,
+        )
+    }
+
+    fn new_for_device(max_bs: usize, enabled: bool, is_cuda_backend: bool) -> Self {
+        Self::with_options(
+            max_bs,
+            enabled,
+            is_cuda_backend,
+            ADAPTIVE_COOLDOWN_TRIGGER,
+            ADAPTIVE_COOLDOWN_SKIP_SEQS,
+        )
+    }
+
+    fn with_options(
+        max_bs: usize,
+        enabled: bool,
+        is_cuda_backend: bool,
+        cooldown_trigger: usize,
+        cooldown_skip_seqs: usize,
+    ) -> Self {
         Self {
             enabled,
             max_bs,
+            is_cuda_backend,
+            cooldown_trigger,
+            cooldown_skip_seqs,
+            consecutive_stand_downs: AtomicUsize::new(0),
+            cooldown_skip_remaining: AtomicUsize::new(0),
             seqs: HashMap::new(),
         }
+    }
+
+    fn is_globally_in_cooldown(&self) -> bool {
+        self.enabled
+            && self.cooldown_skip_remaining.load(Ordering::Acquire) > 0
+            && !self
+                .seqs
+                .values()
+                .any(|st| !matches!(st.phase, AdaptivePhase::StoodDown))
     }
 
     fn is_paused_for_seq(&self, seq_id: Option<usize>) -> bool {
         if !self.enabled {
             return false;
         }
-        seq_id
-            .and_then(|id| self.seqs.get(&id))
-            .is_some_and(|st| matches!(st.phase, AdaptivePhase::StoodDown))
+        match seq_id {
+            Some(id) => match self.seqs.get(&id) {
+                Some(st) => matches!(st.phase, AdaptivePhase::StoodDown),
+                None => self.cooldown_skip_remaining.load(Ordering::Acquire) > 0,
+            },
+            None => self.cooldown_skip_remaining.load(Ordering::Acquire) > 0,
+        }
+    }
+
+    /// Check whether `seq_id` is stood down, atomically claiming one cooldown skip slot
+    /// the first time a new sequence arrives while global cooldown is active.
+    fn try_admit_cooldown_skip(&mut self, seq_id: usize) -> bool {
+        if !self.enabled || self.max_bs < 2 {
+            return false;
+        }
+        if let Some(st) = self.seqs.get(&seq_id) {
+            return matches!(st.phase, AdaptivePhase::StoodDown);
+        }
+        let mut prev_rem = self.cooldown_skip_remaining.load(Ordering::Acquire);
+        let claimed = loop {
+            let Some(next) = prev_rem.checked_sub(1) else {
+                break None;
+            };
+            match self.cooldown_skip_remaining.compare_exchange_weak(
+                prev_rem,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break Some(next),
+                Err(actual) => prev_rem = actual,
+            }
+        };
+        if let Some(remaining_after) = claimed {
+            let consecutive = self.consecutive_stand_downs.load(Ordering::Acquire);
+            let reason = format!(
+                "cooldown_skip(consecutive_stand_downs={consecutive},remaining={remaining_after})"
+            );
+            tracing::debug!(
+                "dflash2 adaptive: seq {seq_id} skipping speculative probe during cooldown (consecutive_stand_downs={consecutive}, remaining={remaining_after})"
+            );
+            self.seqs
+                .insert(seq_id, SeqAdaptiveState::stood_down(self.max_bs, reason));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_consecutive_stand_down(&self, seq_id: usize) {
+        let consecutive = self
+            .consecutive_stand_downs
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if self.cooldown_trigger > 0
+            && self.cooldown_skip_seqs > 0
+            && consecutive >= self.cooldown_trigger
+        {
+            self.cooldown_skip_remaining
+                .store(self.cooldown_skip_seqs, Ordering::Release);
+            tracing::info!(
+                "dflash2 adaptive: seq {seq_id} entered cooldown after {consecutive} consecutive stand-downs (skipping next {} sequences before re-probe)",
+                self.cooldown_skip_seqs
+            );
+        }
+    }
+
+    fn record_spec_success(&self) {
+        self.consecutive_stand_downs.store(0, Ordering::Release);
+        self.cooldown_skip_remaining.store(0, Ordering::Release);
     }
 
     fn stand_down_reason(&self, seq_id: usize) -> Option<&str> {
@@ -2348,12 +2491,17 @@ impl AdaptiveDFlashGate {
         if !self.enabled || self.max_bs < 2 {
             return AdaptiveDecision::Draft(self.max_bs);
         }
+        if self.try_admit_cooldown_skip(seq_id) {
+            return AdaptiveDecision::Paused;
+        }
         let max_bs = self.max_bs;
+        let is_cuda_backend = self.is_cuda_backend;
         let state = self
             .seqs
             .entry(seq_id)
             .or_insert_with(|| SeqAdaptiveState::new(max_bs));
 
+        let mut outcome = AdaptiveOutcome::None;
         if let Some(prev) = state.last_step.take() {
             match prev {
                 LastAdaptiveStep::Speculative {
@@ -2364,7 +2512,8 @@ impl AdaptiveDFlashGate {
                     let commit = (anchor_pos - prev_pos).min(draft_len + 1);
                     let elapsed_ms =
                         now.saturating_duration_since(started_at).as_secs_f64() * 1000.0;
-                    Self::record_spec_observation(seq_id, state, max_bs, commit, elapsed_ms);
+                    outcome =
+                        Self::record_spec_observation(seq_id, state, max_bs, commit, elapsed_ms);
                 }
                 LastAdaptiveStep::PlainProbe {
                     anchor_pos: prev_pos,
@@ -2373,13 +2522,14 @@ impl AdaptiveDFlashGate {
                 } if !warmup && anchor_pos > prev_pos => {
                     let step_ms = now.saturating_duration_since(started_at).as_secs_f64() * 1000.0
                         / ((anchor_pos - prev_pos) as f64);
-                    Self::record_probe_observation(seq_id, state, step_ms);
+                    outcome =
+                        Self::record_probe_observation(seq_id, state, step_ms, is_cuda_backend);
                 }
                 _ => {}
             }
         }
 
-        match &mut state.phase {
+        let decision = match &mut state.phase {
             AdaptivePhase::Warmup { .. } | AdaptivePhase::Active { .. } => {
                 let bs = state.active_bs;
                 state.last_step = Some(LastAdaptiveStep::Speculative {
@@ -2400,7 +2550,15 @@ impl AdaptiveDFlashGate {
                 AdaptiveDecision::ProbePlain
             }
             AdaptivePhase::StoodDown => AdaptiveDecision::Paused,
+        };
+
+        match outcome {
+            AdaptiveOutcome::BecameActive => self.record_spec_success(),
+            AdaptiveOutcome::StoodDown => self.record_consecutive_stand_down(seq_id),
+            AdaptiveOutcome::None => {}
         }
+
+        decision
     }
 
     fn record_spec_observation(
@@ -2409,13 +2567,13 @@ impl AdaptiveDFlashGate {
         max_bs: usize,
         commit: usize,
         elapsed_ms: f64,
-    ) {
+    ) -> AdaptiveOutcome {
         match &mut state.phase {
             AdaptivePhase::Warmup { rounds_ms, commits } => {
                 rounds_ms.push(elapsed_ms);
                 commits.push(commit);
                 if commits.len() < ADAPTIVE_WARMUP_ROUNDS {
-                    return;
+                    return AdaptiveOutcome::None;
                 }
                 let total_commit: usize = commits.iter().sum();
                 let mean_commit = (total_commit as f64) / (commits.len() as f64);
@@ -2441,6 +2599,7 @@ impl AdaptiveDFlashGate {
                     );
                     state.stand_down_reason = Some(reason);
                     state.phase = AdaptivePhase::StoodDown;
+                    AdaptiveOutcome::StoodDown
                 } else if mean_commit >= 4.2 {
                     if state.active_bs < max_bs && mean_commit >= (state.active_bs as f64 - 1.5) {
                         state.active_bs = max_bs;
@@ -2453,6 +2612,7 @@ impl AdaptiveDFlashGate {
                         ema_commit: mean_commit,
                         total_rounds: commits.len(),
                     };
+                    AdaptiveOutcome::BecameActive
                 } else {
                     state.phase = AdaptivePhase::PlainProbe {
                         remaining: ADAPTIVE_PROBE_STEPS,
@@ -2460,6 +2620,7 @@ impl AdaptiveDFlashGate {
                         mean_commit,
                         probe_min_ms: f64::INFINITY,
                     };
+                    AdaptiveOutcome::None
                 }
             }
             AdaptivePhase::Active {
@@ -2473,6 +2634,7 @@ impl AdaptiveDFlashGate {
                     && *ema_commit >= (state.active_bs as f64 - 0.8)
                 {
                     state.active_bs = max_bs;
+                    AdaptiveOutcome::None
                 } else if *total_rounds >= 10 && *ema_commit < 2.0 {
                     let reason = format!(
                         "low_ema_commit(ema_commit={ema_commit:.2},rounds={})",
@@ -2483,13 +2645,21 @@ impl AdaptiveDFlashGate {
                     );
                     state.stand_down_reason = Some(reason);
                     state.phase = AdaptivePhase::StoodDown;
+                    AdaptiveOutcome::StoodDown
+                } else {
+                    AdaptiveOutcome::None
                 }
             }
-            AdaptivePhase::PlainProbe { .. } | AdaptivePhase::StoodDown => {}
+            AdaptivePhase::PlainProbe { .. } | AdaptivePhase::StoodDown => AdaptiveOutcome::None,
         }
     }
 
-    fn record_probe_observation(seq_id: usize, state: &mut SeqAdaptiveState, step_ms: f64) {
+    fn record_probe_observation(
+        seq_id: usize,
+        state: &mut SeqAdaptiveState,
+        step_ms: f64,
+        is_cuda_backend: bool,
+    ) -> AdaptiveOutcome {
         if let AdaptivePhase::PlainProbe {
             remaining,
             spec_ms_per_tok,
@@ -2501,7 +2671,7 @@ impl AdaptiveDFlashGate {
             if *remaining == 0 {
                 // Only CUDA replays plain decode inside a CUDA graph (faster than the eager
                 // probe); Metal/CPU run plain decode at the measured probe speed.
-                let discount = if cfg!(feature = "cuda") {
+                let discount = if is_cuda_backend {
                     ADAPTIVE_CUDA_GRAPH_DISCOUNT
                 } else {
                     1.0
@@ -2519,22 +2689,26 @@ impl AdaptiveDFlashGate {
                         ema_commit: ema,
                         total_rounds: ADAPTIVE_WARMUP_ROUNDS,
                     };
+                    return AdaptiveOutcome::BecameActive;
                 } else {
+                    let decode_label = adaptive_plain_decode_label(is_cuda_backend);
                     let reason = format!(
                         "slower_than_plain_probe(spec={:.2}ms/tok>=est_plain={:.2}ms/tok,mean_commit={:.2})",
                         *spec_ms_per_tok, est_plain_ms, *mean_commit
                     );
                     tracing::info!(
-                        "dflash2 adaptive: seq {seq_id} standing down for CUDA-graph decode (spec={:.2}ms/tok >= est_plain={:.2}ms/tok, mean_commit={:.2})",
+                        "dflash2 adaptive: seq {seq_id} standing down for {decode_label} (spec={:.2}ms/tok >= est_plain={:.2}ms/tok, mean_commit={:.2})",
                         *spec_ms_per_tok,
                         est_plain_ms,
                         *mean_commit
                     );
                     state.stand_down_reason = Some(reason);
                     state.phase = AdaptivePhase::StoodDown;
+                    return AdaptiveOutcome::StoodDown;
                 }
             }
         }
+        AdaptiveOutcome::None
     }
 }
 
@@ -2550,10 +2724,15 @@ pub struct DFlash2Proposer {
 impl DFlash2Proposer {
     pub fn new(draft: Qwen3DFlash2, heads: SpeculativeSharedHeads) -> Self {
         let max_bs = draft.config().block_size();
+        let is_cuda_backend = draft.device.is_cuda();
         Self {
             draft,
             heads,
-            adaptive: AdaptiveDFlashGate::new(max_bs, dflash_adaptive_enabled()),
+            adaptive: AdaptiveDFlashGate::new_for_device(
+                max_bs,
+                dflash_adaptive_enabled(),
+                is_cuda_backend,
+            ),
         }
     }
 
@@ -2625,6 +2804,10 @@ impl SpeculativeProposer for DFlash2Proposer {
         self.draft.config().draft_len()
     }
 
+    fn needs_target_hiddens(&self) -> bool {
+        !self.adaptive.is_globally_in_cooldown()
+    }
+
     fn retain_seqs(&mut self, live: &[usize]) {
         self.adaptive.retain_seqs(live);
     }
@@ -2655,7 +2838,7 @@ impl SpeculativeProposer for DFlash2Proposer {
             return stand_down();
         }
         let seq_id = ctx.seq_ids.first().copied().unwrap_or(0);
-        if self.adaptive.is_paused_for_seq(Some(seq_id)) {
+        if self.adaptive.try_admit_cooldown_skip(seq_id) {
             if let (Some(seq), Some(reason)) = (
                 ctx.sequences.first(),
                 self.adaptive.stand_down_reason(seq_id),
@@ -3514,6 +3697,150 @@ mod tests {
         assert!(gate
             .stand_down_reason(7)
             .is_some_and(|r| r.starts_with("warmup_low_commit(")));
+    }
+
+    #[test]
+    fn dflash_adaptive_gate_consecutive_stand_downs_trigger_cooldown_reprobe_and_reset() {
+        use std::time::Duration;
+
+        // Helper: drive a sequence through warmup + plain probe where spec (29ms/tok)
+        // is slower than plain (15ms/tok) so it stands down.
+        let drive_slow_stand_down =
+            |gate: &mut AdaptiveDFlashGate, seq_id: usize, now: &mut Instant| {
+                let mut pos = 100usize;
+                for c in [3usize, 4, 3, 3] {
+                    assert_eq!(gate.on_step(seq_id, pos, *now), AdaptiveDecision::Draft(8));
+                    pos += c;
+                    *now += Duration::from_millis(95); // ~29 ms/tok
+                }
+                for _ in 0..ADAPTIVE_PROBE_STEPS {
+                    assert_eq!(
+                        gate.on_step(seq_id, pos, *now),
+                        AdaptiveDecision::ProbePlain
+                    );
+                    pos += 1;
+                    *now += Duration::from_millis(15); // 15 ms/tok plain
+                }
+                assert_eq!(gate.on_step(seq_id, pos, *now), AdaptiveDecision::Paused);
+                assert!(gate.is_paused_for_seq(Some(seq_id)));
+            };
+
+        // Helper: drive a sequence through warmup + plain probe where spec beats plain.
+        let drive_fast_active =
+            |gate: &mut AdaptiveDFlashGate, seq_id: usize, now: &mut Instant| {
+                let mut pos = 100usize;
+                for c in [3usize, 4, 3, 3] {
+                    assert_eq!(gate.on_step(seq_id, pos, *now), AdaptiveDecision::Draft(8));
+                    pos += c;
+                    *now += Duration::from_millis(60); // ~18.5 ms/tok
+                }
+                for _ in 0..ADAPTIVE_PROBE_STEPS {
+                    assert_eq!(
+                        gate.on_step(seq_id, pos, *now),
+                        AdaptiveDecision::ProbePlain
+                    );
+                    pos += 1;
+                    *now += Duration::from_millis(45); // 45 ms/tok plain
+                }
+                assert_eq!(gate.on_step(seq_id, pos, *now), AdaptiveDecision::Draft(8));
+                assert!(!gate.is_paused_for_seq(Some(seq_id)));
+            };
+
+        assert_eq!(adaptive_plain_decode_label(true), "CUDA-graph decode");
+        assert_eq!(adaptive_plain_decode_label(false), "plain decode");
+
+        let mut gate = AdaptiveDFlashGate::new_for_device(16, true, false);
+        let mut now = Instant::now();
+
+        // 1. Two slow stand-downs do not yet trigger cooldown.
+        drive_slow_stand_down(&mut gate, 1, &mut now);
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 1);
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+        assert!(!gate.is_paused_for_seq(Some(2)));
+
+        drive_slow_stand_down(&mut gate, 2, &mut now);
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 2);
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+        assert!(!gate.is_paused_for_seq(Some(3)));
+
+        // 2. Third consecutive stand-down triggers cooldown for ADAPTIVE_COOLDOWN_SKIP_SEQS (32).
+        drive_slow_stand_down(&mut gate, 3, &mut now);
+        assert_eq!(
+            gate.consecutive_stand_downs.load(Ordering::Acquire),
+            ADAPTIVE_COOLDOWN_TRIGGER
+        );
+        assert_eq!(
+            gate.cooldown_skip_remaining.load(Ordering::Acquire),
+            ADAPTIVE_COOLDOWN_SKIP_SEQS
+        );
+        assert!(gate.is_globally_in_cooldown());
+
+        // 3. Next 32 sequences skip probing immediately with 0 draft rounds; multiple decode
+        //    steps on the same skipped sequence only consume 1 cooldown slot.
+        for offset in 0..ADAPTIVE_COOLDOWN_SKIP_SEQS {
+            let seq_id = 100 + offset;
+            assert!(gate.is_paused_for_seq(Some(seq_id)));
+            assert_eq!(gate.on_step(seq_id, 50, now), AdaptiveDecision::Paused);
+            assert_eq!(gate.on_step(seq_id, 51, now), AdaptiveDecision::Paused);
+            assert_eq!(gate.on_step(seq_id, 52, now), AdaptiveDecision::Paused);
+            assert!(gate
+                .stand_down_reason(seq_id)
+                .is_some_and(|r| r.starts_with("cooldown_skip(")));
+            assert_eq!(
+                gate.cooldown_skip_remaining.load(Ordering::Acquire),
+                ADAPTIVE_COOLDOWN_SKIP_SEQS - 1 - offset
+            );
+            gate.retain_seqs(&[]);
+        }
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+        assert!(!gate.is_globally_in_cooldown());
+
+        // 4. Re-probe fires on the 33rd sequence; if it still stands down, cooldown re-arms
+        //    immediately after just that 1 probe sequence.
+        let reprobe_fail_id = 200;
+        assert!(!gate.is_paused_for_seq(Some(reprobe_fail_id)));
+        drive_slow_stand_down(&mut gate, reprobe_fail_id, &mut now);
+        assert_eq!(
+            gate.cooldown_skip_remaining.load(Ordering::Acquire),
+            ADAPTIVE_COOLDOWN_SKIP_SEQS
+        );
+        gate.retain_seqs(&[]);
+
+        // Drain the re-armed cooldown window.
+        for offset in 0..ADAPTIVE_COOLDOWN_SKIP_SEQS {
+            let seq_id = 300 + offset;
+            assert_eq!(gate.on_step(seq_id, 50, now), AdaptiveDecision::Paused);
+            gate.retain_seqs(&[]);
+        }
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+
+        // 5. Re-probe succeeds (fast speculative sequence) -> resets consecutive stand-downs
+        //    and cooldown completely!
+        let reprobe_ok_id = 400;
+        assert!(!gate.is_paused_for_seq(Some(reprobe_ok_id)));
+        drive_fast_active(&mut gate, reprobe_ok_id, &mut now);
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 0);
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+        assert!(!gate.is_globally_in_cooldown());
+
+        // Subsequent slow sequence only increments counter to 1 (does not re-arm cooldown).
+        drive_slow_stand_down(&mut gate, 401, &mut now);
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 1);
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
+        assert!(!gate.is_paused_for_seq(Some(402)));
+
+        // A high-acceptance warmup sequence mid-streak also resets consecutive stand-downs.
+        drive_slow_stand_down(&mut gate, 402, &mut now);
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 2);
+        let mut pos = 100usize;
+        for _ in 0..ADAPTIVE_WARMUP_ROUNDS {
+            assert_eq!(gate.on_step(403, pos, now), AdaptiveDecision::Draft(8));
+            pos += 7;
+            now += Duration::from_millis(20);
+        }
+        assert_eq!(gate.on_step(403, pos, now), AdaptiveDecision::Draft(16));
+        assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 0);
+        assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
     }
 
     #[cfg(feature = "cuda")]

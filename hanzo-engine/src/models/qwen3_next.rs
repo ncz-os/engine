@@ -597,13 +597,22 @@ impl DecoderLayer {
     }
 
     fn forward_linear(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
+        self.forward_linear_with_zen8(x, cache, None)
+    }
+
+    fn forward_linear_with_zen8(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
+    ) -> Result<Tensor> {
         let gdn = match &self.layer_impl {
             LayerImpl::LinearAttention(gdn) => gdn,
             _ => hanzo_ml::bail!("Expected linear attention layer"),
         };
         let residual = x;
         let x = self.input_layernorm.forward(x)?;
-        let gdn_out = gdn.forward(&x, cache)?;
+        let gdn_out = gdn.forward_with_zen8_hook(&x, cache, zen8_hook)?;
         let x = (gdn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
@@ -628,6 +637,8 @@ pub struct Model {
     cfg: ModelConfigMetadata,
     num_attention_heads: usize,
     max_seq_len: usize,
+    /// Zero-overhead opt-in Zen 8 runtime hook (`None` when `HANZO_ZEN8_ENABLED` is off).
+    zen8_hook: Option<Arc<Mutex<crate::zen8::Zen8GdnForwardHook>>>,
 }
 
 impl Model {
@@ -835,6 +846,14 @@ impl Model {
         ));
 
         let num_attention_heads = cfg.num_attention_heads / mapper.get_comm_for(0)?.world_size();
+        let zen8_hook = crate::zen8::Zen8GdnForwardHook::from_active_runtime_for_model(
+            num_linear,
+            cfg.hidden_size,
+            cfg.linear_num_value_heads,
+            cfg.linear_key_head_dim,
+            cfg.linear_value_head_dim,
+        )?
+        .map(|h| Arc::new(Mutex::new(h)));
 
         Ok(Self {
             embed_tokens,
@@ -860,7 +879,20 @@ impl Model {
             mapper,
             num_attention_heads,
             max_seq_len: cfg.max_position_embeddings,
+            zen8_hook,
         })
+    }
+
+    /// Attach or detach an opt-in Zen 8 GDN + `TTT-E2E` forward hook (`None` = baseline Zen 7).
+    #[allow(dead_code)]
+    pub fn attach_zen8_hook(&mut self, hook: Option<Arc<Mutex<crate::zen8::Zen8GdnForwardHook>>>) {
+        self.zen8_hook = hook;
+    }
+
+    /// Inspect the currently attached opt-in Zen 8 forward hook, if any.
+    #[allow(dead_code)]
+    pub fn zen8_hook(&self) -> Option<&Arc<Mutex<crate::zen8::Zen8GdnForwardHook>>> {
+        self.zen8_hook.as_ref()
     }
 
     pub fn forward(
@@ -912,6 +944,7 @@ impl Model {
         // The paged cache holds one K/V pair per attention layer, so an attention layer reads it
         // at its ordinal among attention layers, not at its decoder index.
         let mut kv_layer = 0;
+        let mut rec_layer = 0;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             x = self.mapper.map(x, layer_idx)?;
 
@@ -930,9 +963,23 @@ impl Model {
                     {
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        x = forward_pooled(pool, slots, layer_idx, trail, |cache| {
-                            layer.forward_linear(&x, cache)
-                        })?;
+                        if let Some(ref hook_mtx) = self.zen8_hook {
+                            let mut hook = hook_mtx.lock().map_err(|_| {
+                                hanzo_ml::Error::msg("Zen8GdnForwardHook mutex poisoned")
+                            })?;
+                            x = forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                layer.forward_linear_with_zen8(
+                                    &x,
+                                    cache,
+                                    Some((&mut hook, rec_layer)),
+                                )
+                            })?;
+                        } else {
+                            x = forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                layer.forward_linear(&x, cache)
+                            })?;
+                        }
+                        rec_layer += 1;
                     } else {
                         hanzo_ml::bail!(
                             "Hybrid cache layer {layer_idx} is not recurrent for a linear-attention layer."
@@ -944,6 +991,14 @@ impl Model {
 
         let x = x.to_device(&self.device)?;
         let x = self.norm.forward(&x)?;
+        let x = if let Some(ref hook_mtx) = self.zen8_hook {
+            let hook = hook_mtx
+                .lock()
+                .map_err(|_| hanzo_ml::Error::msg("Zen8GdnForwardHook mutex poisoned"))?;
+            hook.apply_pre_lm_head_residual_tensor(&x)?
+        } else {
+            x
+        };
 
         let x = ctx.logits(&x)?;
 

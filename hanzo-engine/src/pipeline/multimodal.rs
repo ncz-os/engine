@@ -355,12 +355,14 @@ impl Loader for MultimodalLoader {
         } else {
             device.clone()
         };
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
-            &device,
-            &self.model_id,
-            paths.get_weight_filenames(),
-            0,
-        )?;
+        let admission_lease =
+            crate::utils::memory_admission::ScopedLoadLease::acquire_for_files_with_isq(
+                &device,
+                &self.model_id,
+                paths.get_weight_filenames(),
+                in_situ_quant,
+                0,
+            )?;
 
         crate::utils::cuda_mempool::set_pool_retain_all(&device)?;
 

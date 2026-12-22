@@ -215,6 +215,11 @@ pub struct ServerBuilder {
     /// Maximum running sequences at any time. If the `tgt_non_granular_index` flag is set for X-LoRA models, this will be set to 1.
     max_seqs: usize,
 
+    /// Whether `max_seqs` was explicitly set by the caller (`--max-seqs` / `.with_max_seqs(...)`);
+    /// when `false`, `AutoHardwareProfile::resolve_max_seqs` selects a safe default from device
+    /// hardware and unified-memory headroom.
+    max_seqs_explicit: bool,
+
     /// Use no KV cache.
     no_kv_cache: bool,
 
@@ -343,6 +348,7 @@ impl Default for ServerBuilder {
             models: Vec::new(),
             default_model_id: None,
             max_seqs: defaults::MAX_SEQS,
+            max_seqs_explicit: false,
             no_kv_cache: defaults::NO_KV_CACHE,
             chat_template: defaults::CHAT_TEMPLATE,
             jinja_explicit: defaults::JINJA_EXPLICIT,
@@ -495,6 +501,16 @@ impl ServerBuilder {
     /// Sets the maximum number of concurrent sequences.
     pub fn with_max_seqs(mut self, max_seqs: usize) -> Self {
         self.max_seqs = max_seqs;
+        self.max_seqs_explicit = true;
+        self
+    }
+
+    /// Sets the maximum number of concurrent sequences if explicitly provided; otherwise leaves
+    /// `max_seqs` to be auto-tuned by [`crate::auto_profile::AutoHardwareProfile`].
+    pub fn with_max_seqs_optional(mut self, max_seqs: Option<usize>) -> Self {
+        if let Some(max_seqs) = max_seqs {
+            self = self.with_max_seqs(max_seqs);
+        }
         self
     }
 
@@ -914,10 +930,6 @@ impl ServerBuilder {
         let dtype = get_model_dtype(&model)?;
         let auto_device_map_params = get_auto_device_map_params(&model)?;
 
-        if tgt_non_granular_index.is_some() {
-            self.max_seqs = 1;
-        }
-        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
         if let Some(chunk_size) = self.prefill_chunk_size {
             hanzo_engine::set_paged_prefill_chunk_size(Some(chunk_size));
         }
@@ -930,6 +942,12 @@ impl ServerBuilder {
         } else {
             init_device(self.cpu, self.seed)?
         };
+
+        let isq = self
+            .in_situ_quant
+            .as_ref()
+            .map(|isq| parse_isq_value(isq, Some(&device)).map_err(|e| anyhow::anyhow!("{e}")))
+            .transpose()?;
 
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();
@@ -955,27 +973,61 @@ impl ServerBuilder {
             qsa_sw.install();
         }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
-        let effective_cache_type = auto_profile.resolve_kv_cache_type(
+        let primary_weight_paths = local_model_weight_paths(&model);
+        let available_headroom_bytes =
+            match hanzo_engine::memory_admission::probe_unified_memory_headroom(
+                &device,
+                &primary_weight_paths,
+                isq,
+            ) {
+                Ok(h) => h.map(|u| u.available_headroom_bytes),
+                Err(e) => {
+                    warn!(
+                        "Unified-memory headroom probe unavailable ({e}); proceeding without headroom cap"
+                    );
+                    None
+                }
+            };
+        if tgt_non_granular_index.is_some() {
+            self.max_seqs = 1;
+        } else if !self.max_seqs_explicit {
+            self.max_seqs = auto_profile.resolve_max_seqs(None, available_headroom_bytes);
+        }
+        auto_profile.set_effective_max_seqs(self.max_seqs);
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
+        let effective_cache_type = auto_profile.resolve_kv_cache_type_for_headroom(
             self.paged_cache_type,
             self.paged_ctxt_len,
             self.max_seqs,
+            available_headroom_bytes,
         );
         auto_profile.set_effective_kv_cache_type(effective_cache_type);
-        auto_profile.apply_runtime_defaults(&device);
-        auto_profile.log_startup();
         let model_hint = model_id_hint(&model).unwrap_or_default();
         let effective_dflash = if self.draft_model.is_some()
             || self.mtp_config.is_some()
             || effective_qsa_sliding.is_some()
         {
-            self.dflash.clone()
+            if let Some(ref exp) = self.dflash {
+                crate::auto_profile::resolve_dflash_for_model_with_headroom(
+                    &model_hint,
+                    Some(exp),
+                    self.no_dflash,
+                    available_headroom_bytes,
+                )?
+            } else {
+                None
+            }
         } else {
-            crate::auto_profile::auto_discover_dflash_for_model(
+            crate::auto_profile::resolve_dflash_for_model_with_headroom(
                 &model_hint,
                 self.dflash.as_ref(),
                 self.no_dflash,
-            )
+                available_headroom_bytes,
+            )?
         };
+        auto_profile.set_effective_dflash_auto(effective_dflash.is_some());
+        auto_profile.apply_runtime_defaults(&device);
+        auto_profile.log_startup();
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params);
         let paged_attn = resolve_qsa_sliding_paged_attn(
             &device,
@@ -1011,12 +1063,6 @@ impl ServerBuilder {
             .build()?;
 
         hanzo_instance_info(&*loader);
-
-        let isq = self
-            .in_situ_quant
-            .as_ref()
-            .map(|isq| parse_isq_value(isq, Some(&device)).map_err(|e| anyhow::anyhow!("{e}")))
-            .transpose()?;
 
         let pipeline: LoadedPipeline = loader.load_model_from_hf(
             None,
@@ -1151,10 +1197,6 @@ impl ServerBuilder {
         let dtype = get_model_dtype(&model)?;
         let auto_device_map_params = get_auto_device_map_params(&model)?;
 
-        if tgt_non_granular_index.is_some() {
-            self.max_seqs = 1;
-        }
-        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
         if let Some(chunk_size) = self.prefill_chunk_size {
             hanzo_engine::set_paged_prefill_chunk_size(Some(chunk_size));
         }
@@ -1167,6 +1209,13 @@ impl ServerBuilder {
         } else {
             init_device(self.cpu, self.seed)?
         };
+
+        let isq = first_model
+            .in_situ_quant
+            .as_ref()
+            .or(self.in_situ_quant.as_ref())
+            .map(|isq| parse_isq_value(isq, Some(&device)).map_err(|e| anyhow::anyhow!("{e}")))
+            .transpose()?;
 
         // Create the first model's pipeline
         let loader: Box<dyn Loader> = LoaderBuilder::new(model.clone())
@@ -1215,28 +1264,62 @@ impl ServerBuilder {
             qsa_sw.install();
         }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
-        let effective_cache_type = auto_profile.resolve_kv_cache_type(
+        let primary_weight_paths = local_model_weight_paths(&model);
+        let available_headroom_bytes =
+            match hanzo_engine::memory_admission::probe_unified_memory_headroom(
+                &device,
+                &primary_weight_paths,
+                isq,
+            ) {
+                Ok(h) => h.map(|u| u.available_headroom_bytes),
+                Err(e) => {
+                    warn!(
+                        "Unified-memory headroom probe unavailable ({e}); proceeding without headroom cap"
+                    );
+                    None
+                }
+            };
+        if tgt_non_granular_index.is_some() {
+            self.max_seqs = 1;
+        } else if !self.max_seqs_explicit {
+            self.max_seqs = auto_profile.resolve_max_seqs(None, available_headroom_bytes);
+        }
+        auto_profile.set_effective_max_seqs(self.max_seqs);
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
+        let effective_cache_type = auto_profile.resolve_kv_cache_type_for_headroom(
             self.paged_cache_type,
             self.paged_ctxt_len,
             self.max_seqs,
+            available_headroom_bytes,
         );
         auto_profile.set_effective_kv_cache_type(effective_cache_type);
-        auto_profile.apply_runtime_defaults(&device);
-        auto_profile.log_startup();
         let multi_model_hint =
             model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
         let effective_dflash = if self.draft_model.is_some()
             || self.mtp_config.is_some()
             || effective_qsa_sliding.is_some()
         {
-            self.dflash.clone()
+            if let Some(ref exp) = self.dflash {
+                crate::auto_profile::resolve_dflash_for_model_with_headroom(
+                    &multi_model_hint,
+                    Some(exp),
+                    self.no_dflash,
+                    available_headroom_bytes,
+                )?
+            } else {
+                None
+            }
         } else {
-            crate::auto_profile::auto_discover_dflash_for_model(
+            crate::auto_profile::resolve_dflash_for_model_with_headroom(
                 &multi_model_hint,
                 self.dflash.as_ref(),
                 self.no_dflash,
-            )
+                available_headroom_bytes,
+            )?
         };
+        auto_profile.set_effective_dflash_auto(effective_dflash.is_some());
+        auto_profile.apply_runtime_defaults(&device);
+        auto_profile.log_startup();
         let mapper = init_mapper(
             &first_model
                 .num_device_layers
@@ -1259,13 +1342,6 @@ impl ServerBuilder {
             effective_cache_type,
             !paged_attn,
         )?;
-
-        let isq = first_model
-            .in_situ_quant
-            .as_ref()
-            .or(self.in_situ_quant.as_ref())
-            .map(|isq| parse_isq_value(isq, Some(&device)).map_err(|e| anyhow::anyhow!("{e}")))
-            .transpose()?;
 
         let mut loaded_model_ids = Vec::new();
         let mut registered_ids = HashSet::new();
@@ -2066,6 +2142,40 @@ enum BaseModelKey {
     Normal {
         model_id: String,
     },
+}
+
+fn local_model_weight_paths(model: &ModelSelected) -> Vec<std::path::PathBuf> {
+    match base_model_key(model) {
+        Some(BaseModelKey::Normal { model_id }) => {
+            hanzo_engine::memory_admission::collect_local_weight_paths(std::path::Path::new(
+                &model_id,
+            ))
+        }
+        Some(BaseModelKey::Gguf {
+            quantized_model_id,
+            quantized_filename,
+        }) => {
+            let base = std::path::Path::new(&quantized_model_id);
+            if base.is_dir() {
+                let mut paths = Vec::new();
+                for part in quantized_filename.split(';') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let candidate = base.join(trimmed);
+                    if candidate.is_file() {
+                        paths.push(candidate);
+                    }
+                }
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+            hanzo_engine::memory_admission::collect_local_weight_paths(base)
+        }
+        None => Vec::new(),
+    }
 }
 
 fn model_id_hint(model: &ModelSelected) -> Option<String> {

@@ -172,6 +172,7 @@ mod mla;
 mod models;
 pub mod network;
 pub mod zen;
+pub mod zen8;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
@@ -187,6 +188,14 @@ pub use models::zen7_loop::{
 pub use models::{
     zen5, zen7, zen7_adapters, zen7_lora, zen7_merge, zen7_telemetry, zen7_tier2, zen7_train,
     zen_family,
+};
+pub use zen8::{
+    active_zen8_runtime_config, set_zen8_runtime_config_override, DeltaProductConfig,
+    DeltaProductSnapshot, DeltaProductState, DeltaProductStepReport, DeltaProductWrite,
+    KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
+    TttE2eSnapshot, Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport, Zen8RuntimeConfig,
+    Zen8SessionRuntime, Zen8SessionSnapshot, ENV_HANZO_ZEN8_DELTAPRODUCT_RANK,
+    ENV_HANZO_ZEN8_ENABLED, ENV_HANZO_ZEN8_KAI_ENTROPY_THRESHOLD, ENV_HANZO_ZEN8_TTT_E2E_STEPS,
 };
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an

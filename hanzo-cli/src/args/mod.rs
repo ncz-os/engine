@@ -921,10 +921,10 @@ pub struct GlobalOptions {
 /// Runtime options for inference
 #[derive(clap::Args, Clone, Deserialize)]
 pub struct RuntimeOptions {
-    /// Maximum concurrent sequences
-    #[arg(long, default_value_t = 32)]
-    #[serde(default = "default_max_seqs")]
-    pub max_seqs: usize,
+    /// Maximum concurrent sequences (auto-tuned from hardware & memory headroom when omitted)
+    #[arg(long)]
+    #[serde(default)]
+    pub max_seqs: Option<usize>,
 
     /// Disable KV cache entirely
     #[arg(long)]
@@ -1015,7 +1015,8 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub dflash_block_size: usize,
 
-    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery (otherwise auto-enabled only when
+    /// unified-memory headroom suffices).
     #[arg(long = "no-dflash", default_value_t = false)]
     #[serde(default)]
     pub no_dflash: bool,
@@ -1308,7 +1309,8 @@ pub struct BenchRuntimeOptions {
     #[arg(long, default_value_t = 0)]
     pub dflash_block_size: usize,
 
-    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery (otherwise auto-enabled only when
+    /// unified-memory headroom suffices).
     #[arg(long = "no-dflash", default_value_t = false)]
     pub no_dflash: bool,
 
@@ -1730,7 +1732,7 @@ impl Default for GlobalOptions {
 impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
-            max_seqs: 32,
+            max_seqs: None,
             no_kv_cache: false,
             prefix_cache_n: 16,
             prefill_chunk_size: None,
@@ -1791,10 +1793,6 @@ fn parse_token_source(s: &str) -> Result<TokenSource, String> {
 
 fn default_token_source() -> TokenSource {
     TokenSource::CacheToken
-}
-
-fn default_max_seqs() -> usize {
-    32
 }
 
 fn default_prefix_cache_n() -> usize {

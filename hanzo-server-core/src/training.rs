@@ -62,6 +62,9 @@ pub struct CreateTrainingClientRequest {
 pub struct TrainingClientInfo {
     pub id: String,
     pub base_model: String,
+    /// Measured canonical SHA-256 of the loaded base model shards & config; present once ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_sha256: Option<String>,
     pub status: TrainingClientStatus,
     /// Why the load failed, when `status == failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,6 +174,14 @@ pub struct SaveWeightsResponse {
     /// inference LoRA loader to sample from the trained weights.
     pub path: String,
     pub format: String,
+    /// Measured canonical SHA-256 of the frozen base model shards & config.
+    pub base_model_sha256: String,
+    /// Measured SHA-256 of the written `adapter_model.safetensors`.
+    pub adapter_sha256: String,
+    /// Path to the canonical `provenance_receipt.json` emitted beside the adapter.
+    pub receipt_path: String,
+    /// Deterministic SHA-256 of the provenance receipt payload.
+    pub receipt_sha256: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -226,6 +237,7 @@ impl TrainingState {
 struct Meta {
     status: Option<TrainingClientStatus>,
     error: Option<String>,
+    base_model_sha256: Option<String>,
     trainable_params: Option<usize>,
     forward_backward_calls: usize,
     optim_steps: usize,
@@ -269,11 +281,19 @@ impl Session {
         match loaded {
             Ok(client) => {
                 let trainable_params = client.num_trainable_params();
+                let base_model_sha256 = client.base_model_sha256().to_string();
                 *self.client.blocking_lock() = Some(client);
                 let mut meta = self.meta.lock().expect("training meta lock");
                 meta.status = Some(TrainingClientStatus::Ready);
+                meta.base_model_sha256 = Some(base_model_sha256.clone());
                 meta.trainable_params = Some(trainable_params);
-                tracing::info!(id = %self.id, model = %self.base_model, trainable_params, "training client ready");
+                tracing::info!(
+                    id = %self.id,
+                    model = %self.base_model,
+                    base_model_sha256 = %base_model_sha256,
+                    trainable_params,
+                    "training client ready"
+                );
             }
             Err(e) => {
                 let mut meta = self.meta.lock().expect("training meta lock");
@@ -289,6 +309,7 @@ impl Session {
         TrainingClientInfo {
             id: self.id.clone(),
             base_model: self.base_model.clone(),
+            base_model_sha256: meta.base_model_sha256.clone(),
             status: meta.status.unwrap_or(TrainingClientStatus::Loading),
             error: meta.error.clone(),
             lora_config: self.lora.clone(),
@@ -632,16 +653,21 @@ pub async fn training_save_weights(
         .join(&id)
         .join(&req.name);
     let guard = session.ready_client().await?;
-    let path = tokio::task::spawn_blocking(move || {
+    let (path, receipt) = tokio::task::spawn_blocking(move || {
         let client = guard.as_ref().expect("ready_client guarantees Some");
-        client.save_weights_and_get_sampling_client(&path)
+        client.save_weights_with_receipt(&path, None, None)
     })
     .await
     .map_err(internal)?
     .map_err(internal)?;
+    let receipt_path = path.join(hanzo_train::PROVENANCE_RECEIPT_FILENAME);
     Ok(Json(SaveWeightsResponse {
         path: path.display().to_string(),
         format: "peft".to_string(),
+        base_model_sha256: receipt.base_model_sha256,
+        adapter_sha256: receipt.adapter_sha256,
+        receipt_path: receipt_path.display().to_string(),
+        receipt_sha256: receipt.receipt_sha256,
     }))
 }
 

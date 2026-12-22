@@ -1371,6 +1371,19 @@ impl GatedDeltaNet {
     }
 
     pub fn forward(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
+        self.forward_with_zen8_hook(x, cache, None)
+    }
+
+    /// Forward pass with an optional Zen 8 [`crate::zen8::Zen8GdnForwardHook`].
+    ///
+    /// When `zen8_hook` is `None` or disabled (`!hook.is_enabled()`), runs the exact baseline
+    /// Zen 7 `cache.recurrence` path with zero extra overhead and exact `0.0` numerical diff.
+    pub fn forward_with_zen8_hook(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        zen8_hook: Option<(&mut crate::zen8::Zen8GdnForwardHook, usize)>,
+    ) -> Result<Tensor> {
         let (batch_size, seq_len, _hidden) = x.dims3()?;
         let dtype = x.dtype();
         let v_per_group = self.num_v_heads / self.num_k_heads;
@@ -1463,8 +1476,23 @@ impl GatedDeltaNet {
         let q = l2_norm(&q, 1e-6)?;
         let k = l2_norm(&k, 1e-6)?;
 
-        // 7. Apply recurrence
-        let y = cache.recurrence(&q, &k, &v, &g, &beta)?;
+        // 7. Apply recurrence (zero-overhead opt-in Zen 8 DeltaProduct hook when active)
+        let y = match zen8_hook {
+            Some((hook, rec_layer_idx))
+                if hook.is_enabled() && hook.config().deltaproduct_active() =>
+            {
+                hook.recurrence_tensor(
+                    rec_layer_idx,
+                    &q,
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    &mut cache.recurrent_state,
+                )?
+            }
+            _ => cache.recurrence(&q, &k, &v, &g, &beta)?,
+        };
 
         cache.seqlen_offset += seq_len;
 

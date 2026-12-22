@@ -680,6 +680,7 @@ mod tests {
             weights,
             bos_token_id: Some(1),
             eos_token_id: Some(2),
+            base_model_sha256: "a".repeat(64),
         };
         let lora = LoraConfig {
             rank: 8,

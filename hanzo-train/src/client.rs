@@ -16,10 +16,13 @@ use std::path::{Path, PathBuf};
 use hanzo_ml::{backprop::GradStore, DType, Device, Tensor, D};
 use hanzo_nn::{AdamW, Optimizer, VarMap};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::loader::{load_base_model, BaseModel};
 use crate::model::LoraModel;
+use crate::provenance::{HardwareFingerprint, TrainingProvenanceReceipt};
+use crate::save::SaveProvenanceContext;
 use crate::types::{
     AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams,
 };
@@ -31,6 +34,12 @@ pub struct TrainingClient {
     tokenizer: Tokenizer,
     eos_token_id: Option<u32>,
     bos_token_id: Option<u32>,
+    base_model_sha256: String,
+    dataset_sha256: Option<String>,
+    batch_hasher: Sha256,
+    batches_seen: usize,
+    steps: usize,
+    loss_curve: Vec<f32>,
     device: Device,
     dtype: DType,
     optimizer: Option<AdamW>,
@@ -76,6 +85,10 @@ fn from_base(
     device: Device,
     dtype: DType,
 ) -> anyhow::Result<TrainingClient> {
+    anyhow::ensure!(
+        crate::provenance::is_valid_sha256_hex(&base.base_model_sha256),
+        "BaseModel must carry a valid measured 64-hex base_model_sha256 (fail-closed)"
+    );
     let varmap = VarMap::new();
     let model = LoraModel::new(&base.config, &base.weights, &lora, &varmap)?;
     Ok(TrainingClient {
@@ -85,6 +98,12 @@ fn from_base(
         tokenizer: base.tokenizer,
         eos_token_id: base.eos_token_id,
         bos_token_id: base.bos_token_id,
+        base_model_sha256: base.base_model_sha256,
+        dataset_sha256: None,
+        batch_hasher: Sha256::new(),
+        batches_seen: 0,
+        steps: 0,
+        loss_curve: Vec::new(),
         device,
         dtype,
         optimizer: None,
@@ -107,6 +126,27 @@ impl TrainingClient {
     }
     pub fn dtype(&self) -> DType {
         self.dtype
+    }
+    pub fn base_model_sha256(&self) -> &str {
+        &self.base_model_sha256
+    }
+    pub fn set_dataset_sha256(&mut self, sha256: String) {
+        self.dataset_sha256 = Some(sha256);
+    }
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+    pub fn loss_curve(&self) -> &[f32] {
+        &self.loss_curve
+    }
+    pub fn effective_dataset_sha256(&self) -> Option<String> {
+        if let Some(ref ds) = self.dataset_sha256 {
+            return Some(ds.clone());
+        }
+        if self.batches_seen > 0 {
+            return Some(hex::encode(self.batch_hasher.clone().finalize()));
+        }
+        None
     }
     pub fn num_trainable_params(&self) -> usize {
         self.varmap
@@ -193,6 +233,18 @@ impl TrainingClient {
             ..Default::default()
         };
         out.metrics.insert("loss".into(), loss_val);
+        self.loss_curve.push(loss_val);
+        self.batches_seen += 1;
+        for datum in data {
+            self.batch_hasher
+                .update((datum.model_input.len() as u64).to_be_bytes());
+            for &tok in datum.model_input.to_ints() {
+                self.batch_hasher.update(tok.to_be_bytes());
+            }
+            for &tgt in &datum.target_tokens {
+                self.batch_hasher.update(tgt.to_be_bytes());
+            }
+        }
         Ok(out)
     }
 
@@ -211,6 +263,7 @@ impl TrainingClient {
             Some(opt) => opt.set_params(params.to_hanzo()),
         }
         self.optimizer.as_mut().unwrap().step(&grads)?;
+        self.steps += 1;
         Ok(())
     }
 
@@ -239,13 +292,36 @@ impl TrainingClient {
         Ok(generated)
     }
 
-    /// Write the LoRA adapter (safetensors + `adapter_config.json`) in PEFT layout so
-    /// the engine's inference loader can pick it up. Returns the adapter directory.
+    /// Write the LoRA adapter (`adapter_model.safetensors`, `adapter_config.json`) AND
+    /// a verified canonical `provenance_receipt.json` (with optional ML-DSA-65 attestation).
+    pub fn save_weights_with_receipt(
+        &self,
+        dir: impl AsRef<Path>,
+        signing_seed: Option<&[u8; 32]>,
+        chain_id: Option<u64>,
+    ) -> anyhow::Result<(PathBuf, TrainingProvenanceReceipt)> {
+        let dataset_sha = self.effective_dataset_sha256();
+        let ctx = SaveProvenanceContext {
+            base_model_sha256: &self.base_model_sha256,
+            dataset_sha256: dataset_sha.as_deref(),
+            steps: self.steps,
+            loss_curve: &self.loss_curve,
+            trainable_params: self.num_trainable_params(),
+            hardware: HardwareFingerprint::detect(&self.device, self.dtype),
+            signing_seed,
+            chain_id,
+        };
+        crate::save::write_adapter_with_provenance(dir, self.model.adapters(), &self.lora, &ctx)
+    }
+
+    /// Write the LoRA adapter (safetensors + `adapter_config.json` + `provenance_receipt.json`)
+    /// in PEFT layout so the engine's inference loader can pick it up. Returns the adapter directory.
     pub fn save_weights_and_get_sampling_client(
         &self,
         dir: impl AsRef<Path>,
     ) -> anyhow::Result<PathBuf> {
-        crate::save::write_adapter(dir, self.model.adapters(), &self.lora)
+        let (path, _receipt) = self.save_weights_with_receipt(dir, None, None)?;
+        Ok(path)
     }
 }
 

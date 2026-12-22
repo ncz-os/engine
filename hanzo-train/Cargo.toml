@@ -23,6 +23,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+chrono.workspace = true
+ml-dsa.workspace = true
 tempfile.workspace = true
 safetensors.workspace = true
 # onig explicit: the workspace tokenizers dep is default-features=false, and a
