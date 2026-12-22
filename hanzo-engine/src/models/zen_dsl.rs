@@ -96,6 +96,14 @@ pub(crate) fn qmatmul_moe_dims_and_format(
             };
             (e, inter, ggml_dtype_to_quant_format(*dtype))
         }
+        #[cfg(feature = "rocm")]
+        QMatMul::RocmQuant { qtensor, dtype, .. } => {
+            let (e, inter) = match qtensor.shape().dims3() {
+                Ok((e, n, _k)) => (e.max(1), n.max(1)),
+                Err(_) => (fallback_experts.max(1), fallback_inter.max(1)),
+            };
+            (e, inter, ggml_dtype_to_quant_format(*dtype))
+        }
     }
 }
 
