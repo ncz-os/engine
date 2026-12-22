@@ -1358,31 +1358,93 @@ fn synthetic_metaspace_nonfirst_unigram_parity() {
     assert_parity_bytes(&cfg, &["hello world", "abc 123", "a b"]);
 }
 
+/// Build a BPE config whose `pre_tokenizer` field is supplied directly.
+fn bpe_config_from_pre(pre_tokenizer: serde_json::Value) -> Vec<u8> {
+    synthetic_byte_level_config(
+        json!(null),
+        pre_tokenizer,
+        json!(null),
+        json!([]),
+        false,
+        true,
+    )
+}
+
+fn assert_parity(cfg: &[u8], hf: &tokenizers::Tokenizer, hz: &Tokenizer, s: &str) {
+    let a = hz.encode(s).unwrap();
+    let b = hf.encode(s, true).unwrap().get_ids().to_vec();
+    assert_eq!(
+        a,
+        b,
+        "ids diverge for {s:?} config: {}",
+        String::from_utf8_lossy(cfg)
+    );
+}
+
 #[test]
-fn probe_metaspace_first_vs_nonfirst() {
+fn test_first_prepend_parity_and_split_metaspace_no_underflow() {
     let mk_pre = |items: serde_json::Value| json!({"type": "Sequence", "pretokenizers": items});
-    let meta =
-        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true});
-    let split_removed = json!({"type": "Split", "pattern": {"String": " "}, "behavior": "Removed", "invert": false});
-    let split_isolated = json!({"type": "Split", "pattern": {"String": " "}, "behavior": "Isolated", "invert": false});
-    let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-    let configs = [
-        (
-            "split+meta+bl",
-            mk_pre(json!([split_removed, meta.clone(), byte_level.clone()])),
-        ),
-        ("meta", mk_pre(json!([meta.clone()]))),
+    let meta_first = json!({
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "first",
+        "split": true
+    });
+    let split_removed = json!({
+        "type": "Split",
+        "pattern": { "String": " " },
+        "behavior": "Removed",
+        "invert": false
+    });
+    let split_isolated = json!({
+        "type": "Split",
+        "pattern": { "String": " " },
+        "behavior": "Isolated",
+        "invert": false
+    });
+    let digits = json!({ "type": "Digits", "individual_digits": false });
+    let byte_level = json!({
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": false,
+        "use_regex": false
+    });
+
+    // Claim 1: Sequence [Split(Removed), Metaspace, <step>] must not underflow.
+    let split_configs = [
+        mk_pre(json!([
+            split_removed.clone(),
+            meta_first.clone(),
+            digits.clone()
+        ])),
+        mk_pre(json!([
+            split_removed.clone(),
+            meta_first.clone(),
+            byte_level.clone()
+        ])),
     ];
-    let _ = split_isolated;
-    for (name, pre) in configs {
-        let cfg =
-            synthetic_byte_level_config(json!(null), pre, json!(null), json!([]), false, true);
+    let samples = ["hello world", "a b c", "hello 1 world"];
+    for pre in split_configs {
+        let cfg = bpe_config_from_pre(pre);
         let hf = tokenizers::Tokenizer::from_bytes(&cfg).expect("hf load");
         let hz = Tokenizer::from_bytes(&cfg).expect("hz load");
-        for s in ["hello world", " hello world ", "a b"] {
-            let a = hz.encode(s).unwrap();
-            let b = hf.encode(s, true).unwrap().get_ids().to_vec();
-            println!("{name:22} {s:18} hz={a:?} hf={b:?} eq={}", a == b);
+        for s in samples {
+            assert_parity(&cfg, &hf, &hz, s);
+        }
+    }
+
+    // Claim 2: prepend_scheme "first" applies to the first surviving piece.
+    let prepend_configs = [
+        mk_pre(json!([split_removed.clone(), meta_first.clone()])),
+        mk_pre(json!([split_isolated.clone(), meta_first.clone()])),
+        mk_pre(json!([meta_first.clone()])),
+    ];
+    for pre in prepend_configs {
+        let cfg = bpe_config_from_pre(pre);
+        let hf = tokenizers::Tokenizer::from_bytes(&cfg).expect("hf load");
+        let hz = Tokenizer::from_bytes(&cfg).expect("hz load");
+        for s in samples {
+            assert_parity(&cfg, &hf, &hz, s);
         }
     }
 }
