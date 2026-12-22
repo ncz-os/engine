@@ -253,18 +253,22 @@ impl CixZhouyiExecutor {
             );
         }
         let path = self.model_dir.join(name);
-        if let Some(dir) = self.model_dir.to_str().filter(|d| !d.is_empty()) {
-            let canonical_dir = std::fs::canonicalize(dir)
-                .map_err(|e| anyhow::anyhow!("failed to resolve CIX model dir `{dir}`: {e}"))?;
-            let canonical_path = std::fs::canonicalize(&path).map_err(|e| {
-                anyhow::anyhow!("failed to resolve CIX graph `{}`: {e}", path.display())
-            })?;
-            if !canonical_path.starts_with(&canonical_dir) {
-                anyhow::bail!(
-                    "CIX graph path escapes the model directory: {}",
-                    path.display()
-                );
-            }
+        let dir = if self.model_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.model_dir.as_path()
+        };
+        let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
+            anyhow::anyhow!("failed to resolve CIX model dir `{}`: {e}", dir.display())
+        })?;
+        let canonical_path = std::fs::canonicalize(&path).map_err(|e| {
+            anyhow::anyhow!("failed to resolve CIX graph `{}`: {e}", path.display())
+        })?;
+        if !canonical_path.starts_with(&canonical_dir) {
+            anyhow::bail!(
+                "CIX graph path escapes the model directory: {}",
+                path.display()
+            );
         }
         Ok(path)
     }

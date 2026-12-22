@@ -361,6 +361,15 @@ impl NpuEmbeddingModel {
         let cap = batch.checked_mul(max_seq).ok_or_else(|| {
             anyhow::anyhow!("encoded batch shape overflow: batch={batch} max_seq={max_seq}")
         })?;
+        // Refuse what no compiled graph can hold before allocating for it.
+        let graphs = &self.manifest.graphs;
+        let max_batch = graphs.iter().map(|g| g.batch).max().unwrap_or(0);
+        let widest = graphs.iter().map(|g| g.seq).max().unwrap_or(0);
+        if batch > max_batch || max_seq > widest {
+            anyhow::bail!(
+                "no compiled bucket fits batch={batch} seq={max_seq} (largest batch {max_batch}, seq {widest})"
+            );
+        }
         let mut all_ids = Vec::with_capacity(cap);
         let mut all_mask = Vec::with_capacity(cap);
         let mut truncation = false;
@@ -458,7 +467,15 @@ impl NpuEmbeddingModel {
     }
 
     /// A vector of a cut-off input looks valid, so over-long text is an error here.
-    fn reject_truncated(&self, encoded: &NpuEncodedBatch) -> Result<()> {
+    fn reject_unusable(&self, encoded: &NpuEncodedBatch) -> Result<()> {
+        // A row without tokens would pool to a zero vector.
+        if encoded
+            .attention_mask
+            .chunks(encoded.seq.max(1))
+            .any(|row| row.iter().all(|&m| m == 0))
+        {
+            anyhow::bail!("input has no tokens");
+        }
         if encoded.truncated {
             anyhow::bail!(
                 "input is longer than the model's {} tokens",
@@ -470,13 +487,13 @@ impl NpuEmbeddingModel {
 
     pub fn embed_sentence(&self, sentence: &str) -> Result<Vec<f32>> {
         let encoded = self.encode(&[sentence], self.manifest.max_seq_len)?;
-        self.reject_truncated(&encoded)?;
+        self.reject_unusable(&encoded)?;
         self.embed_encoded(&encoded)
     }
 
     pub fn embed_sentences(&self, sentences: &[&str]) -> Result<Vec<Vec<f32>>> {
         let encoded = self.encode(sentences, self.manifest.max_seq_len)?;
-        self.reject_truncated(&encoded)?;
+        self.reject_unusable(&encoded)?;
         let flat = self.embed_encoded(&encoded)?;
         let need = sentences
             .len()
@@ -919,6 +936,19 @@ file_name = "graph_2_16.cix"
         )
         .unwrap();
         assert!(model.encode(&["hello"], 16).is_err());
+    }
+
+    #[test]
+    fn encode_refuses_more_rows_than_any_bucket_holds() {
+        let model = NpuEmbeddingModel::new(
+            Box::new(MockExecutor::new()),
+            Arc::new(MockTokenizer),
+            manifest_with_normalize(),
+        )
+        .unwrap();
+        let widest = model.manifest.graphs.iter().map(|g| g.batch).max().unwrap();
+        let rows = vec!["a"; widest + 1];
+        assert!(model.encode(&rows, 8).is_err());
     }
 
     #[test]

@@ -94,9 +94,17 @@ fn validate_relative_file_name(file_name: &str) -> anyhow::Result<()> {
 const MAX_DIM: usize = 65_536;
 /// Largest compiled batch a manifest may declare.
 const MAX_BATCH: usize = 1_024;
+/// Largest number of compiled graphs in one manifest.
+const MAX_GRAPHS: usize = 64;
+/// Largest manifest file read.
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Manifest {
     pub fn parse(path: &Path) -> anyhow::Result<Self> {
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_MANIFEST_BYTES {
+            anyhow::bail!("manifest is {len} bytes; the limit is {MAX_MANIFEST_BYTES}");
+        }
         let raw = std::fs::read_to_string(path)?;
         let parsed: Self = toml::from_str(&raw)?;
         parsed.validate()?;
@@ -124,6 +132,12 @@ impl Manifest {
         }
         if self.graphs.is_empty() {
             anyhow::bail!("manifest must declare at least one compiled graph bucket");
+        }
+        if self.graphs.len() > MAX_GRAPHS {
+            anyhow::bail!("manifest declares more than {MAX_GRAPHS} graphs");
+        }
+        if !matches!(self.pooling.as_deref(), None | Some("graph" | "mean")) {
+            anyhow::bail!("manifest `pooling` must be \"graph\" or \"mean\"");
         }
         if self.hidden_dim == 0 {
             anyhow::bail!("manifest `hidden_dim` must be > 0");
