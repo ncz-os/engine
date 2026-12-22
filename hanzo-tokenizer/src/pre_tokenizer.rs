@@ -473,7 +473,7 @@ impl PreTokenizer {
         if input.is_empty() {
             return Vec::new();
         }
-        let mut pieces: Vec<(Cow<'_, str>, usize, usize)> =
+        let mut pieces: Vec<(Cow<'_, str>, usize)> =
             vec![(Cow::Borrowed(input), input.len())];
         self.apply_general(&mut pieces);
         pieces
