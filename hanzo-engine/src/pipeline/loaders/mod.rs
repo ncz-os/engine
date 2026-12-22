@@ -43,6 +43,7 @@ pub use embedding_loaders::{
     AutoEmbeddingLoader, BertLoader, EmbeddingGemma2Loader, EmbeddingGemmaLoader,
     EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader, EmbeddingModule,
     EmbeddingModulePaths, EmbeddingModuleType, NomicBertLoader, Qwen3EmbeddingLoader,
+    XLMRobertaLoader,
 };
 
 pub use animation_loaders::{

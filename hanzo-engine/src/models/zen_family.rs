@@ -248,6 +248,10 @@ mod tests {
             EmbeddingLoaderType::from_str("zen5-embedding").unwrap(),
             EmbeddingLoaderType::Qwen3Embedding
         );
+        assert_eq!(
+            EmbeddingLoaderType::from_str("zen-embedding-2").unwrap(),
+            EmbeddingLoaderType::EmbeddingGemma2
+        );
     }
 
     #[test]

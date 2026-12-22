@@ -13,6 +13,7 @@ use crate::{
         embedding_gemma2::{self, EmbeddingGemma2, EmbeddingGemma2Config},
         nomic_bert::{NomicBertConfig, NomicBertEmbeddingModel},
         qwen3_embedding::{Config as Qwen3EmbeddingConfig, Model as Qwen3EmbeddingModel},
+        xlm_roberta::{XLMRobertaConfig, XLMRobertaEmbeddingModel},
     },
     matformer::MatformerSliceConfig,
     pipeline::{loaders::auto_device_map::NonMappedSubModel, NormalLoadingMetadata},
@@ -59,6 +60,10 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
     ) -> Result<Box<dyn EmbeddingModel + Send + Sync>>;
     fn is_gptx(&self, config: &str) -> Result<bool>;
     fn has_causal_attention(&self, config: &str) -> Result<bool>;
+    /// Whether `ModelDType::Auto` should prefer `DType::F16` over `DType::BF16` on GPU/Metal.
+    fn prefer_f16_auto_dtype(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn get_device_for_tensor(
         &self,
@@ -103,8 +108,10 @@ pub enum EmbeddingLoaderType {
     /// handled by a dedicated vision loader rather than the token-model path.
     #[serde(rename = "ijepa")]
     Ijepa,
-    #[serde(rename = "bert", alias = "xlmroberta", alias = "roberta")]
+    #[serde(rename = "bert")]
     Bert,
+    #[serde(rename = "xlm-roberta", alias = "xlmroberta", alias = "roberta")]
+    XLMRoberta,
     /// Nomic-BERT text encoder.
     #[serde(rename = "nomicbert")]
     NomicBert,
@@ -115,14 +122,14 @@ impl EmbeddingLoaderType {
     pub fn from_causal_lm_name(name: &str) -> Result<Self> {
         match name {
             "Gemma3TextModel" => Ok(Self::EmbeddingGemma),
-            "EmbeddingGemma2Model" => Ok(Self::EmbeddingGemma2),
+            "EmbeddingGemma2Model" | "ZenEmbedding2Model" => Ok(Self::EmbeddingGemma2),
             "Qwen3ForCausalLM"
             | "ZenEmbeddingModel"
             | "Zen3EmbeddingModel"
             | "Zen5EmbeddingModel" => Ok(Self::Qwen3Embedding),
             "BertModel" | "BertForMaskedLM" => Ok(Self::Bert),
             "XLMRobertaModel" | "XLMRobertaForMaskedLM" | "RobertaModel" | "RobertaForMaskedLM" => {
-                Ok(Self::Bert)
+                Ok(Self::XLMRoberta)
             }
             "NomicBertModel" => Ok(Self::NomicBert),
             other => anyhow::bail!(
@@ -137,15 +144,18 @@ impl FromStr for EmbeddingLoaderType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "embeddinggemma" => Ok(Self::EmbeddingGemma),
-            "embeddinggemma2" => Ok(Self::EmbeddingGemma2),
+            "embeddinggemma2" | "embedding-gemma-2" | "embedding_gemma2" | "zen-embedding-2" => {
+                Ok(Self::EmbeddingGemma2)
+            }
             "qwen3embedding" | "zen-embedding" | "zen3-embedding" | "zen5-embedding" => {
                 Ok(Self::Qwen3Embedding)
             }
             "ijepa" => Ok(Self::Ijepa),
-            "bert" | "xlmroberta" | "roberta" => Ok(Self::Bert),
+            "bert" => Ok(Self::Bert),
+            "xlm-roberta" | "xlmroberta" | "roberta" | "bge-m3" => Ok(Self::XLMRoberta),
             "nomicbert" => Ok(Self::NomicBert),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `xlmroberta`, `roberta`, `nomicbert`."
+                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `embeddinggemma2`, `qwen3embedding`, `ijepa`, `bert`, `nomicbert`, `xlm-roberta`."
             )),
         }
     }
@@ -159,6 +169,7 @@ impl Display for EmbeddingLoaderType {
             Self::Qwen3Embedding => write!(f, "qwen3embedding"),
             Self::Ijepa => write!(f, "ijepa"),
             Self::Bert => write!(f, "bert"),
+            Self::XLMRoberta => write!(f, "xlm-roberta"),
             Self::NomicBert => write!(f, "nomicbert"),
         }
     }
@@ -316,6 +327,7 @@ impl AutoEmbeddingLoader {
             EmbeddingLoaderType::EmbeddingGemma2 => Ok(Box::new(EmbeddingGemma2Loader)),
             EmbeddingLoaderType::Qwen3Embedding => Ok(Box::new(Qwen3EmbeddingLoader)),
             EmbeddingLoaderType::Bert => Ok(Box::new(BertLoader)),
+            EmbeddingLoaderType::XLMRoberta => Ok(Box::new(XLMRobertaLoader)),
             EmbeddingLoaderType::NomicBert => Ok(Box::new(NomicBertLoader)),
             // I-JEPA is a vision encoder with a dedicated (tokenizer-free) loader; it is
             // never resolved through the token-model auto-detect path.
@@ -341,6 +353,9 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     }
     fn has_causal_attention(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.has_causal_attention(config)
+    }
+    fn prefer_f16_auto_dtype(&self, config: &str) -> Result<bool> {
+        Self::get_loader(config)?.prefer_f16_auto_dtype(config)
     }
     fn is_gptx(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_gptx(config)
@@ -907,10 +922,8 @@ impl DeviceMappedModelLoader for Qwen3EmbeddingLoader {
 /// [`EmbeddingModelLoader`] for a BERT encoder (sentence-transformers embeddings).
 ///
 /// Bidirectional (non-causal). Serves `BertModel`/`BertForMaskedLM` checkpoints such as
-/// `sentence-transformers/all-MiniLM-L6-v2`, and the RoBERTa/XLM-RoBERTa encoders
-/// (`RobertaModel`, `XLMRobertaModel`) behind models like `BAAI/bge-m3`; the pipeline
-/// applies the model's `modules.json` pooling + normalization on top of the returned
-/// token states.
+/// `sentence-transformers/all-MiniLM-L6-v2`; the pipeline applies the model's
+/// `modules.json` pooling + normalization on top of the returned token states.
 pub struct BertLoader;
 
 impl EmbeddingModelLoader for BertLoader {
@@ -921,7 +934,7 @@ impl EmbeddingModelLoader for BertLoader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn EmbeddingModel + Send + Sync>> {
-        let cfg = BertConfig::from_json(config)?;
+        let cfg: BertConfig = serde_json::from_str(config)?;
 
         Ok(Box::new(BertEmbeddingModel::new(
             &cfg,
@@ -937,8 +950,11 @@ impl EmbeddingModelLoader for BertLoader {
     fn has_causal_attention(&self, _: &str) -> Result<bool> {
         Ok(false)
     }
+    fn prefer_f16_auto_dtype(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        let cfg = BertConfig::from_json(config)?;
+        let cfg: BertConfig = serde_json::from_str(config)?;
         Ok(Box::new(cfg))
     }
 }
@@ -1041,6 +1057,150 @@ impl DeviceMappedModelLoader for BertLoader {
         let head_dim = cfg.hidden_size / cfg.num_attention_heads;
         let cfg = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
+            num_layers: cfg.num_hidden_layers,
+            hidden_size: cfg.hidden_size,
+            num_kv_heads: cfg.num_attention_heads,
+            num_attn_heads: cfg.num_attention_heads,
+            sliding_window: None,
+            k_head_dim: head_dim,
+            v_head_dim: head_dim,
+            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+        };
+
+        Ok(Box::new(cfg))
+    }
+}
+
+/// [`EmbeddingModelLoader`] for an XLM-RoBERTa / RoBERTa encoder (e.g. `BAAI/bge-m3`).
+pub struct XLMRobertaLoader;
+
+impl EmbeddingModelLoader for XLMRobertaLoader {
+    fn load(
+        &self,
+        config: &str,
+        vb: ShardedVarBuilder,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: AttentionImplementation,
+    ) -> Result<Box<dyn EmbeddingModel + Send + Sync>> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+
+        Ok(Box::new(XLMRobertaEmbeddingModel::new(
+            &cfg,
+            vb,
+            self.is_gptx(config)?,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?))
+    }
+    fn is_gptx(&self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn has_causal_attention(&self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn prefer_f16_auto_dtype(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+        Ok(Box::new(cfg))
+    }
+}
+
+impl IsqModelLoader for XLMRobertaLoader {
+    fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
+        Ok(Vec::new())
+    }
+    fn immediate_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
+        Ok(Vec::new())
+    }
+}
+
+impl DeviceMappedModelLoader for XLMRobertaLoader {
+    fn mapped_max_act_size_elems(
+        &self,
+        config: &str,
+        params: &AutoDeviceMapParams,
+    ) -> Result<usize> {
+        let AutoDeviceMapParams::Text {
+            max_seq_len,
+            max_batch_size,
+        } = params
+        else {
+            anyhow::bail!("Expected text AutoDeviceMapParams for this model!")
+        };
+
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+
+        Ok(
+            max_batch_size
+                * cfg.num_attention_heads
+                * max_seq_len.min(&ATTENTION_CHUNK_SIZE).pow(2),
+        )
+    }
+
+    fn non_mapped_max_act_size_elems(
+        &self,
+        _config: &str,
+        _params: &AutoDeviceMapParams,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn non_mapped_size_in_bytes(
+        &self,
+        config: &str,
+        dtype: DType,
+        weight_pack_factor: usize,
+        _matformer_config: Option<&MatformerSliceConfig>,
+    ) -> Result<usize> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+
+        let elems = {
+            let word = cfg.hidden_size * cfg.vocab_size / weight_pack_factor;
+            let position = cfg.hidden_size * cfg.max_position_embeddings;
+            let token_type = cfg.hidden_size * cfg.type_vocab_size;
+            let norm = 2 * cfg.hidden_size;
+            word + position + token_type + norm
+        };
+        Ok(elems * dtype.size_in_bytes())
+    }
+
+    fn layer_sizes_in_bytes(
+        &self,
+        config: &str,
+        dtype: DType,
+        weight_pack_factor: usize,
+        _matformer_config: Option<&MatformerSliceConfig>,
+    ) -> Result<Vec<usize>> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+
+        let h = cfg.hidden_size;
+        let i = cfg.intermediate_size;
+        let per_layer_elems = {
+            let qkvo = 4 * (h * h / weight_pack_factor + h);
+            let norms = 2 * (2 * h);
+            let intermediate = h * i / weight_pack_factor + i;
+            let output = i * h / weight_pack_factor + h;
+            qkvo + norms + intermediate + output
+        };
+        Ok(vec![
+            per_layer_elems * dtype.size_in_bytes();
+            cfg.num_hidden_layers
+        ])
+    }
+
+    fn num_layers(&self, config: &str) -> Result<usize> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+        Ok(cfg.num_hidden_layers)
+    }
+
+    fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
+        let cfg: XLMRobertaConfig = serde_json::from_str(config)?;
+
+        let head_dim = cfg.head_dim();
+        let cfg = ModelConfigMetadata {
+            max_seq_len: cfg.max_seq_len(),
             num_layers: cfg.num_hidden_layers,
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.num_attention_heads,

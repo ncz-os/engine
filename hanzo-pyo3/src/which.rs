@@ -71,6 +71,8 @@ pub enum EmbeddingArchitecture {
     EmbeddingGemma,
     EmbeddingGemma2,
     Qwen3Embedding,
+    Bert,
+    XLMRoberta,
 }
 
 impl From<EmbeddingArchitecture> for EmbeddingLoaderType {
@@ -79,6 +81,8 @@ impl From<EmbeddingArchitecture> for EmbeddingLoaderType {
             EmbeddingArchitecture::EmbeddingGemma => EmbeddingLoaderType::EmbeddingGemma,
             EmbeddingArchitecture::EmbeddingGemma2 => EmbeddingLoaderType::EmbeddingGemma2,
             EmbeddingArchitecture::Qwen3Embedding => EmbeddingLoaderType::Qwen3Embedding,
+            EmbeddingArchitecture::Bert => EmbeddingLoaderType::Bert,
+            EmbeddingArchitecture::XLMRoberta => EmbeddingLoaderType::XLMRoberta,
         }
     }
 }

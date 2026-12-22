@@ -6,5 +6,6 @@ pub(crate) mod inputs_processor;
 mod layers;
 pub(crate) mod nomic_bert;
 pub(crate) mod qwen3_embedding;
+pub(crate) mod xlm_roberta;
 
 pub use layers::{Dense, DenseActivation, Normalize, Pooling};

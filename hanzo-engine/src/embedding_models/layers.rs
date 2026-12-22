@@ -108,21 +108,53 @@ impl Module for Pooling {
             hanzo_ml::bail!("xs does not match the expected embedding dimension.");
         }
         let len = xs.dim(1)?;
+        let orig_dtype = xs.dtype();
+        let needs_f32 = orig_dtype != DType::F32
+            && self.modes.iter().any(|m| {
+                matches!(
+                    m,
+                    PoolingMode::Mean | PoolingMode::MeanSqrtLen | PoolingMode::WeightedMean
+                )
+            });
+        let xs_f32 = if needs_f32 {
+            Some(xs.to_dtype(DType::F32)?)
+        } else {
+            None
+        };
         let outputs = self
             .modes
             .iter()
             .map(|mode| match mode {
                 PoolingMode::Cls => xs.i((.., 0, ..)),
                 PoolingMode::Max => xs.max(1),
-                PoolingMode::Mean => xs.mean(1),
-                PoolingMode::MeanSqrtLen => xs.sum(1)? / (len as f64).sqrt(),
+                PoolingMode::Mean => {
+                    let t = xs_f32.as_ref().unwrap_or(xs).mean(1)?;
+                    if needs_f32 {
+                        t.to_dtype(orig_dtype)
+                    } else {
+                        Ok(t)
+                    }
+                }
+                PoolingMode::MeanSqrtLen => {
+                    let t = (xs_f32.as_ref().unwrap_or(xs).sum(1)? / (len as f64).sqrt())?;
+                    if needs_f32 {
+                        t.to_dtype(orig_dtype)
+                    } else {
+                        Ok(t)
+                    }
+                }
                 PoolingMode::WeightedMean => {
                     // Position i weighs i + 1.
+                    let src = xs_f32.as_ref().unwrap_or(xs);
                     let w = Tensor::arange(1u32, len as u32 + 1, xs.device())?
                         .to_dtype(DType::F32)?
-                        .to_dtype(xs.dtype())?
                         .reshape((1, len, 1))?;
-                    xs.broadcast_mul(&w)?.sum(1)? / ((len * (len + 1)) as f64 / 2.)
+                    let t = (src.broadcast_mul(&w)?.sum(1)? / ((len * (len + 1)) as f64 / 2.))?;
+                    if needs_f32 {
+                        t.to_dtype(orig_dtype)
+                    } else {
+                        Ok(t)
+                    }
                 }
                 PoolingMode::LastToken => xs.i((.., len - 1, ..)),
             })
@@ -131,15 +163,26 @@ impl Module for Pooling {
     }
 }
 
-/// Normalize layer
+/// Normalize layer (accumulates L2 norm in `F32` to avoid `F16` squaring overflow and `1e-12`
+/// underflow).
 #[derive(Deserialize, Debug, Clone)]
 pub struct Normalize;
 
 impl Module for Normalize {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let norm = (xs.sqr()?.sum(1)? + 1e-12)?.sqrt()?;
-
-        xs.broadcast_div(&norm.unsqueeze(D::Minus1)?)
+        let orig_dtype = xs.dtype();
+        let xs_f32 = if orig_dtype != DType::F32 {
+            xs.to_dtype(DType::F32)?
+        } else {
+            xs.clone()
+        };
+        let norm = (xs_f32.sqr()?.sum(1)? + 1e-12)?.sqrt()?;
+        let normed = xs_f32.broadcast_div(&norm.unsqueeze(D::Minus1)?)?;
+        if orig_dtype != DType::F32 {
+            normed.to_dtype(orig_dtype)
+        } else {
+            Ok(normed)
+        }
     }
 }
 
@@ -215,6 +258,19 @@ mod tests {
         assert!((w[0] - 22. / 6.).abs() < 1e-6 && (w[1] - 6. / 6.).abs() < 1e-6);
         let s = pool("mean_sqrt_len_tokens")?;
         assert!((s[0] - 9. / 3f32.sqrt()).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn f16_normalize_and_mean_pool_avoid_overflow() -> Result<()> {
+        // Values ~300 across 16 dims -> sum(x^2) = 1.44e6 >> F16 max (65504).
+        let xs = Tensor::full(300.0f32, (1, 4, 16), &Device::Cpu)?.to_dtype(DType::F16)?;
+        let p = parse(r#"{"embedding_dimension": 16, "pooling_mode": "mean"}"#).unwrap();
+        let normed = Normalize.forward(&p.forward(&xs)?)?.to_dtype(DType::F32)?;
+        let v = normed.squeeze(0)?.to_vec1::<f32>()?;
+        assert!(v.iter().all(|x| x.is_finite()));
+        let l2: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((l2 - 1.0).abs() < 1e-3, "unit norm expected, got {l2}");
         Ok(())
     }
 }

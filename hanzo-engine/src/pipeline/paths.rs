@@ -30,7 +30,7 @@ use crate::{
 const SAFETENSOR_MATCH: &str = r"model-\d+-of-\d+\.safetensors\b";
 const QUANT_SAFETENSOR_MATCH: &str = r"model\.safetensors\b";
 const CONSOLIDATED_SAFETENSOR_MATCH: &str = r"consolidated\.safetensors\b";
-const PICKLE_MATCH: &str = r"pytorch_model-\d{5}-of-\d{5}.((pth)|(pt)|(bin))\b";
+const PICKLE_MATCH: &str = r"pytorch_model(-\d{5}-of-\d{5})?\.((pth)|(pt)|(bin))\b";
 
 #[derive(Clone, Debug)]
 pub struct LoraAdapterPaths {
@@ -394,6 +394,17 @@ pub fn get_model_paths(
                 .clone()
                 .filter(|x| x.ends_with(".pth") || x.ends_with(".pt") || x.ends_with(".bin"))
                 .collect::<Vec<_>>();
+            // Prefer root-level pickle weights (e.g. `pytorch_model.bin`) over subdirectory files.
+            let root_pickles = pickles
+                .iter()
+                .filter(|x| !x.contains('/'))
+                .cloned()
+                .collect::<Vec<_>>();
+            let pickles = if !root_pickles.is_empty() {
+                root_pickles
+            } else {
+                pickles
+            };
             let uqff_residual = listing
                 .clone()
                 .filter(|x| x == UQFF_RESIDUAL_SAFETENSORS)
@@ -709,6 +720,9 @@ mod tests {
         let pickle_match = Regex::new(PICKLE_MATCH)?;
 
         let positive_ids = [
+            "pytorch_model.bin",
+            "pytorch_model.pt",
+            "pytorch_model.pth",
             "pytorch_model-00001-of-00002.bin",
             "pytorch_model-00002-of-00002.bin",
         ];
@@ -717,6 +731,8 @@ mod tests {
             "pytorch_model-0000a-of-00002.bin",
             "pytorch_model-000-of-00003.bin",
             "pytorch_consolidated.bin",
+            "colbert_linear.pt",
+            "sparse_linear.pt",
         ];
         for id in positive_ids {
             assert!(pickle_match.is_match(id));
