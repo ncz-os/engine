@@ -489,8 +489,10 @@ impl EmbeddingModel for NomicBertEmbeddingModel {
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
 
         // Return the full sequence output (pooling is done in the pipeline).
+        // Layers may sit on other devices; callers expect the result on `device()`.
         self.encoder
-            .forward(&hidden_states, &attention_mask, &*self.mapper)
+            .forward(&hidden_states, &attention_mask, &*self.mapper)?
+            .to_device(&self.device)
     }
 
     fn device(&self) -> &Device {
