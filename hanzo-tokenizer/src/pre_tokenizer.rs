@@ -563,11 +563,13 @@ impl PreTokenizer {
                 let mut next = Vec::with_capacity(pieces.len());
                 for (piece, base_end, src_len) in pieces.drain(..) {
                     let base_start = base_end.saturating_sub(piece.len());
-                    let piece_src_len = src_len.saturating_sub(base_end.saturating_sub(base_start));
+                    // src_len tracks how many original input bytes the piece
+                    // covers. Keep it unchanged across Metaspace rewriting so
+                    // downstream steps never see a zeroed span.
+                    let piece_src_len = src_len.min(base_end.max(piece.len()));
                     for part in metaspace_pieces(self, &piece, base_start) {
                         let end = part.end.min(base_end);
-                        let sub_src_len = piece_src_len.min(end.saturating_sub(base_start));
-                        next.push((Cow::Owned(part.text), end, sub_src_len));
+                        next.push((Cow::Owned(part.text), end, piece_src_len));
                     }
                 }
                 *pieces = next;
@@ -2093,6 +2095,10 @@ mod tests {
             assert!(
                 *src_len <= *end,
                 "src_len {src_len} exceeds offset {end} for {text:?}"
+            );
+            assert!(
+                *src_len > 0,
+                "src_len zeroed for {text:?} (src_len={src_len}, end={end})"
             );
         }
     }

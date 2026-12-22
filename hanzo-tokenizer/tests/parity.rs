@@ -1382,6 +1382,26 @@ fn assert_parity(cfg: &[u8], hf: &tokenizers::Tokenizer, hz: &Tokenizer, s: &str
 }
 
 #[test]
+fn test_src_len_not_zeroed_after_expansion() {
+    // Reviewer scenario: piece src_len=10, expanded to len 11, base_end=10,
+    // base_start=0. src_len must remain >0 through downstream steps.
+    let pre = json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {"type": "Split", "pattern": { "String": " " }, "behavior": "Removed", "invert": false},
+            {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": true},
+            {"type": "Digits", "individual_digits": false}
+        ]
+    });
+    let cfg = bpe_config_from_pre(pre);
+    let hf = tokenizers::Tokenizer::from_bytes(&cfg).expect("hf load");
+    let hz = Tokenizer::from_bytes(&cfg).expect("hz load");
+    for s in ["hello world", "a b c", "hello 1 world"] {
+        assert_parity(&cfg, &hf, &hz, s);
+    }
+}
+
+#[test]
 fn test_first_prepend_parity_and_split_metaspace_no_underflow() {
     let mk_pre = |items: serde_json::Value| json!({"type": "Sequence", "pretokenizers": items});
     let meta_first = json!({
