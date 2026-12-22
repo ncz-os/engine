@@ -81,7 +81,10 @@ impl OpenVinoExecutor {
             .read_model_from_file(&as_str(&xml)?, &as_str(&bin)?)
             .with_context(|| format!("reading graph {}", xml.display()))?;
         if model.is_dynamic() {
-            anyhow::bail!("graph {} has dynamic shapes; export it fixed", xml.display());
+            anyhow::bail!(
+                "graph {} has dynamic shapes; export it fixed",
+                xml.display()
+            );
         }
         let compiled = core
             .compile_model(&model, DeviceType::from(self.device.as_str()))

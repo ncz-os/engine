@@ -10,14 +10,14 @@ pub(crate) mod test_utils;
 pub mod utils;
 
 pub use cix::CixZhouyiExecutor;
-#[cfg(feature = "openvino-npu")]
-pub use openvino::OpenVinoExecutor;
 pub use executor::{BucketSpec, GraphBundle, GraphExecutor, ProbeStatus};
 pub use manifest::{Manifest, ManifestBucket};
 pub use model::{
     build_model_from_dir, create_executor, executor_probe, FastTokenizer, NpuEmbeddingModel,
     NpuEncodedBatch, NpuTokenizer, NPU_MANIFEST_FILE,
 };
+#[cfg(feature = "openvino-npu")]
+pub use openvino::OpenVinoExecutor;
 pub use response::NpuEmbeddingResponse;
 #[cfg(test)]
 pub use test_utils::{MockExecutor, MockShared, MockTokenizer};
@@ -63,8 +63,8 @@ mod hardware_tests {
     #[ignore]
     fn cix_bench() {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
-        let dir = std::env::var("HANZO_NPU_MODEL_DIR")
-            .unwrap_or_else(|_| var("HANZO_NPU_CIX_MODEL_DIR"));
+        let dir =
+            std::env::var("HANZO_NPU_MODEL_DIR").unwrap_or_else(|_| var("HANZO_NPU_CIX_MODEL_DIR"));
         let hidden: usize = var("HANZO_NPU_BENCH_HIDDEN").parse().unwrap();
         let batch: usize = var("HANZO_NPU_BENCH_BATCH").parse().unwrap();
         // Rows carry `token_ids`, so the tokenizer is not on the path measured.
