@@ -890,8 +890,14 @@ impl Pipeline for EmbeddingPipeline {
             lengths,
         } = *inputs.downcast::<ModelInputs>().expect("Downcast failed.");
 
-        let hidden = self.model.forward(&input_ids, &flash_meta)?;
-        let xs = apply_modules(&hidden, lengths.as_deref(), &self.modules)?;
+        // On CPU this runs the pass on the pool sized to the physical cores. The global
+        // rayon pool defaults to one thread per logical CPU, which is slower here.
+        let device = input_ids.device().clone();
+        let (model, modules) = (&self.model, &self.modules);
+        let xs = device.with_context(|| {
+            let hidden = model.forward(&input_ids, &flash_meta)?;
+            apply_modules(&hidden, lengths.as_deref(), modules)
+        })?;
 
         Ok(ForwardInputsResult::Embeddings { embeddings: xs })
     }
