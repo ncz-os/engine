@@ -89,7 +89,7 @@ hanzo-kernel = { version = "0.2.49", default-features = false }
 default = ["code-execution", "kai"]
 kai = ["hanzo-server-core/kai"]
 cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda", "hanzo-bench/cuda", "hanzo-train/cuda"]
-vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan", "hanzo-bench/vulkan"]
+vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan", "hanzo-bench/vulkan", "hanzo-train/vulkan"]
 rocm = ["hanzo-engine/rocm", "hanzo-server-core/rocm", "hanzo-bench/rocm", "hanzo-train/rocm"]
 nccl = ["hanzo-engine/nccl", "hanzo-server-core/nccl", "hanzo-bench/nccl"]
 cudnn = ["hanzo-engine/cudnn", "hanzo-server-core/cudnn", "hanzo-bench/cudnn"]
