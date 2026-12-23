@@ -51,13 +51,34 @@ fn product(lhs: &[f32], rhs: &[f32], out: &mut [f32], depth: usize, op: Product)
 }
 
 fn softmax(row: &mut [f32]) {
-    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.;
-    for x in row.iter_mut() {
-        *x = (*x - max).exp();
-        sum += *x;
+    const LANES: usize = 16;
+    // Independent lanes let the compiler vectorize the two reductions.
+    let mut max = [f32::NEG_INFINITY; LANES];
+    let chunks = row.chunks_exact(LANES);
+    let rest = chunks.remainder();
+    for chunk in chunks {
+        for (m, &x) in max.iter_mut().zip(chunk) {
+            *m = m.max(x);
+        }
     }
-    let inv = sum.recip();
+    let max = max
+        .iter()
+        .chain(rest)
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    for x in row.iter_mut() {
+        *x -= max;
+    }
+    hanzo_ml::cpu::vmath::exp_in_place(row);
+    let mut sum = [0f32; LANES];
+    let chunks = row.chunks_exact(LANES);
+    let rest = chunks.remainder();
+    for chunk in chunks {
+        for (s, &x) in sum.iter_mut().zip(chunk) {
+            *s += x;
+        }
+    }
+    let inv = sum.iter().chain(rest).sum::<f32>().recip();
     for x in row {
         *x *= inv;
     }
