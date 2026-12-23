@@ -3504,12 +3504,12 @@ dependencies = [
 [[package]]
 name = "hanzo-flash-attn"
 version = "0.11.38"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "anyhow",
  "bindgen_cuda",
  "half",
- "hanzo-flash-attn-build 0.11.10 (git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002)",
+ "hanzo-flash-attn-build 0.11.10 (git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d)",
  "hanzo-ml",
 ]
 
@@ -3528,7 +3528,7 @@ dependencies = [
 [[package]]
 name = "hanzo-flash-attn-build"
 version = "0.11.10"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3552,7 +3552,7 @@ dependencies = [
 [[package]]
 name = "hanzo-kernel"
 version = "0.2.50"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "cubecl",
  "half",
@@ -3562,7 +3562,7 @@ dependencies = [
 [[package]]
 name = "hanzo-kernel-macros"
 version = "0.1.3"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3572,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "hanzo-kernels"
 version = "0.11.44"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "glob",
  "hanzo-bindgen-cuda",
@@ -3628,7 +3628,7 @@ dependencies = [
 [[package]]
 name = "hanzo-metal-kernels"
 version = "0.11.49"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "block2",
  "half",
@@ -3643,7 +3643,7 @@ dependencies = [
 [[package]]
 name = "hanzo-ml"
 version = "0.11.130"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "accelerate-src",
  "ash",
@@ -3823,7 +3823,7 @@ dependencies = [
 [[package]]
 name = "hanzo-rocm-kernels"
 version = "0.11.49"
-source = "git+https://github.com/ncz-os/ml.git?rev=bd6920f50abb13dd01e78f0091e7bcfacc91e002#bd6920f50abb13dd01e78f0091e7bcfacc91e002"
+source = "git+https://github.com/ncz-os/ml.git?rev=0195457ccefb08663718e3f4d70e01ecba87a53d#0195457ccefb08663718e3f4d70e01ecba87a53d"
 dependencies = [
  "dirs 5.0.1",
  "half",
