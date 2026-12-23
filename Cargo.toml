@@ -270,10 +270,10 @@ opt-level = 3
 opt-level = 1
 
 [patch.crates-io]
-hanzo-flash-attn = { git = "https://github.com/ncz-os/ml.git", rev = "0195457ccefb08663718e3f4d70e01ecba87a53d" }
-hanzo-kernel = { git = "https://github.com/ncz-os/ml.git", rev = "0195457ccefb08663718e3f4d70e01ecba87a53d" }
-hanzo-kernel-macros = { git = "https://github.com/ncz-os/ml.git", rev = "0195457ccefb08663718e3f4d70e01ecba87a53d" }
-hanzo-metal-kernels = { git = "https://github.com/ncz-os/ml.git", rev = "0195457ccefb08663718e3f4d70e01ecba87a53d" }
-hanzo-ml = { git = "https://github.com/ncz-os/ml.git", rev = "0195457ccefb08663718e3f4d70e01ecba87a53d" }
+hanzo-flash-attn = { git = "https://github.com/ncz-os/ml.git", rev = "c139ef277711d0fac399a3032f75edaab118fd60" }
+hanzo-kernel = { git = "https://github.com/ncz-os/ml.git", rev = "c139ef277711d0fac399a3032f75edaab118fd60" }
+hanzo-kernel-macros = { git = "https://github.com/ncz-os/ml.git", rev = "c139ef277711d0fac399a3032f75edaab118fd60" }
+hanzo-metal-kernels = { git = "https://github.com/ncz-os/ml.git", rev = "c139ef277711d0fac399a3032f75edaab118fd60" }
+hanzo-ml = { git = "https://github.com/ncz-os/ml.git", rev = "c139ef277711d0fac399a3032f75edaab118fd60" }
 
 
